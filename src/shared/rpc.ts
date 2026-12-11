@@ -15,12 +15,26 @@ import type {
 import type { PackInfo, ResolvedPack } from "./pack";
 import type { CharacterInfo } from "./character";
 
-type Tab = "chat" | "timeline" | "settings";
+import type { PanelTab as Tab, ProjectView, MemoryEntry, MemoryKind } from "./companion";
+
+import type { FolderView } from "./folders";
 
 /** 펫 창과 패널 창이 같은 스키마를 쓴다 */
+
 export type StudyPetRPC = {
 	bun: RPCSchema<{
 		requests: {
+			getProjects: { params: {}; response: ProjectView };
+			setProject: { params: { id: string }; response: ProjectView };
+			createProject: { params: { name: string }; response: ProjectView };
+			listMemory: { params: { query: string }; response: MemoryEntry[] };
+			saveMemory: { params: { project: string; id?: string; messageId?: string; text:string; kind: MemoryKind; dueAt: number|null }; response: boolean };
+			deleteMemory: { params: { project: string; id: string }; response: boolean };
+			getFolders: { params: {}; response: FolderView };
+			addFolders: { params: { project: string }; response: FolderView };
+			removeFolder: { params: { project: string; id: string }; response: FolderView };
+			answerFileReview: { params: { id: string; accept: boolean }; response: boolean };
+			snooze: { params: {}; response: boolean };
 			ask: {
 				/** webSearch: true면 답하기 전에 질문으로 웹 검색을 먼저 한다. attachments: addAttachment/captureAttachment로 받은 id */
 				params: { text: string; attachments?: string[]; webSearch?: boolean };
@@ -59,6 +73,7 @@ export type StudyPetRPC = {
 			openPanel: { params: { tab?: Tab }; response: { ok: boolean } };
 			resizePet: { params: { width: number; height: number }; response: { ok: boolean } };
 			/** 펫 창을 옆으로 천천히 이동 (걷기 행동). 화면 밖으로는 안 나감 */
+			stopWalk: { params: {}; response: { ok: boolean } };
 			walkPet: { params: { dx: number; durationMs: number }; response: { ok: boolean } };
 			/** 펫 드래그. start에서 창 위치를 기억하고, move는 시작점 기준 이동량(dx, dy)만큼 옮긴다. end에서 위치 저장 */
 			dragPet: { params: { phase: "start" | "move" | "end"; dx?: number; dy?: number }; response: { ok: boolean } };
@@ -83,6 +98,8 @@ export type StudyPetRPC = {
 	webview: RPCSchema<{
 		requests: {};
 		messages: {
+			projectChanged: {};
+			foldersChanged: {};
 			messageAdded: ChatMessage;
 			messageDelta: { id: string; delta: string };
 			messageDone: { id: string; text: string; error?: boolean };
@@ -102,7 +119,7 @@ export type StudyPetRPC = {
 			captureState: CaptureState;
 			timelineAdded: TimelineEntry;
 			/** 펫이 먼저 건네는 말 (격려, 농담, 휴식 권유) */
-			petSays: { text: string; kind: "encourage" | "joke" | "break" | "nudge" };
+			petSays: { text: string; proactive?:boolean; kind: "encourage" | "joke" | "break" | "nudge" };
 			/** 마우스 커서 위치. 펫 창 왼쪽 위 기준 좌표(창 밖이면 음수나 창 크기보다 큰 값) */
 			cursor: { x: number; y: number };
 		};

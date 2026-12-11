@@ -2,10 +2,13 @@
 // 스크린샷은 개수(maxShots)와 보관 시간(retentionMin) 두 기준으로 자동 삭제한다.
 
 import { Utils } from "electrobun/main";
-import { existsSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, unlinkSync, mkdtempSync, renameSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { dataDir, getSettings } from "./settings";
 
+import { allowedApp, type WindowTarget } from "./screenPolicy";
+
+const guard = join(dirname(process.execPath), "../Resources/app/helpers/screen-guard");
 const MAX_EDGE = 1568; // 긴 변 최대 픽셀
 export const shotsDir = join(dataDir, "shots");
 if (!existsSync(shotsDir)) mkdirSync(shotsDir, { recursive: true });
@@ -22,19 +25,22 @@ export function requestScreenPermission(): boolean {
 	return granted;
 }
 
-/** 현재 맨 앞에 있는 앱 이름 (권한 없이 쓸 수 있는 lsappinfo 사용) */
-export function frontmostApp(): string {
-	if (process.platform !== "darwin") return "";
+export async function allowedWindow(): Promise<WindowTarget | null> {
+	if (!getSettings().capture.allowedApps.length || screenLocked() || !hasScreenPermission()) return null;
 	try {
-		const front = Bun.spawnSync(["/usr/bin/lsappinfo", "front"], { stdout: "pipe" }).stdout.toString().trim();
-		if (!front) return "";
-		const info = Bun.spawnSync(["/usr/bin/lsappinfo", "info", "-only", "name", front], { stdout: "pipe" })
-			.stdout.toString();
-		const m = info.match(/"(?:LSDisplayName|name)"="([^"]*)"/i) ?? info.match(/=\s*"([^"]+)"/);
-		return m?.[1] ?? "";
-	} catch {
-		return "";
-	}
+		const p = Bun.spawn([guard, "target"], { stdout: "pipe", stderr: "ignore", timeout: 5000 });
+		const raw = await new Response(p.stdout).text();
+		if (await p.exited !== 0) return null;
+		const target: WindowTarget = JSON.parse(raw);
+		return Number.isInteger(target.id) && target.id > 0 && allowedApp(target, getSettings().capture) ? target : null;
+	} catch { return null; }
+}
+
+export async function safePixels(path: string) {
+	try {
+		const p = Bun.spawn([guard, "inspect", path], { stdout: "ignore", stderr: "ignore", timeout: 30000 });
+		return await p.exited === 0;
+	} catch { return false; }
 }
 
 /** 마지막 키보드/마우스 입력 이후 지난 초 */
@@ -51,38 +57,37 @@ export function idleSeconds(): number {
 
 /** 화면이 잠겨 있으면 true (잠금 중에는 IOConsoleUsers에 CGSSessionScreenIsLocked=Yes가 생긴다) */
 export function screenLocked(): boolean {
-	if (process.platform !== "darwin") return false;
+	if (process.platform !== "darwin") return true;
 	try {
-		const out = Bun.spawnSync(["/usr/sbin/ioreg", "-n", "Root", "-d1"], { stdout: "pipe" }).stdout.toString();
-		return /"CGSSessionScreenIsLocked"\s*=\s*Yes/.test(out);
+		const probe = Bun.spawnSync(["/usr/sbin/ioreg", "-n", "Root", "-d1"], {stdout:"pipe",stderr:"ignore"});
+		const out=probe.stdout.toString();
+		return probe.exitCode!==0 || !out.includes("IOConsoleUsers") || /"CGSSessionScreenIsLocked"\s*=\s*Yes/.test(out);
 	} catch {
-		return false;
+		return true;
 	}
 }
 
-/** 현재 메인 화면을 캡처해서 파일로 저장. 권한이 없거나 실패하면 null */
-export async function captureScreen(): Promise<Shot | null> {
-	if (process.platform !== "darwin") return null;
-	if (!hasScreenPermission()) return null;
-
-	const ts = Date.now();
-	const path = join(shotsDir, `${ts}.jpg`);
-	// -x: 소리 없음, -m: 메인 디스플레이만, -t jpg
-	const cap = Bun.spawn(["/usr/sbin/screencapture", "-x", "-m", "-t", "jpg", path], {
-		stdout: "ignore",
-		stderr: "pipe",
-	});
-	if ((await cap.exited) !== 0 || !existsSync(path)) {
-		console.error("[capture] screencapture 실패", await new Response(cap.stderr).text());
-		return null;
+// Only the selected window is captured. The raw image never enters the retained ring.
+export async function captureScreen(target: WindowTarget): Promise<Shot | null> {
+	const stage = mkdtempSync(join(shotsDir, ".inspect-"));
+	const raw = join(stage, "window.jpg");
+	try {
+		const cap = Bun.spawn(["/usr/sbin/screencapture", "-x", "-o", "-l", String(target.id), "-t", "jpg", raw],
+			{ stdout: "ignore", stderr: "ignore" });
+		if (await cap.exited !== 0 || !existsSync(raw) || !(await safePixels(raw))) return null;
+		const resize = Bun.spawn(["/usr/bin/sips", "-Z", String(MAX_EDGE), "-s", "formatOptions", "70", raw],
+			{ stdout: "ignore", stderr: "ignore" });
+		if (await resize.exited !== 0) return null;
+		const current = await allowedWindow();
+		if (current?.id !== target.id || current.bundle !== target.bundle) return null;
+		const ts = Date.now();
+		const path = join(shotsDir, ts + ".jpg");
+		renameSync(raw,path);
+		pruneShots();
+		return { path, ts };
+	} finally {
+		rmSync(stage, {recursive:true,force:true});
 	}
-	const resize = Bun.spawn(
-		["/usr/bin/sips", "-Z", String(MAX_EDGE), "-s", "formatOptions", "70", path],
-		{ stdout: "ignore", stderr: "ignore" },
-	);
-	await resize.exited;
-	pruneShots();
-	return { path, ts };
 }
 
 export function listShots(): Shot[] {
@@ -122,6 +127,9 @@ export function deleteAllShots(): number {
 	return n;
 }
 
+for (const entry of readdirSync(shotsDir)) {
+	if (entry.startsWith(".inspect-")) rmSync(join(shotsDir,entry), {recursive:true,force:true});
+}
 // 캡처를 하지 않는 동안에도 오래된 스크린샷이 남지 않게 주기적으로 정리
 pruneShots();
 setInterval(() => pruneShots(), 5 * 60_000);

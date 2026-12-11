@@ -12,14 +12,15 @@ import {
 	deleteShot,
 	fingerprint,
 	fingerprintDiff,
-	frontmostApp,
-	hasScreenPermission,
+	allowedWindow,
 	idleSeconds,
 	screenLocked,
 } from "./capture";
-import { appLog } from "./log";
+import { store } from "./companion";
+import { ProactiveEngine, type Intervention } from "./proactive";
+import { allowedApp } from "./screenPolicy";
 import { complete, supportsVision } from "./llm/router";
-import { dataDir, getSettings } from "./settings";
+import { dataDir, getSettings, saveSettings } from "./settings";
 
 const timelinePath = join(dataDir, "timeline.jsonl");
 const MAX_TIMELINE_MEM = 300;
@@ -28,12 +29,11 @@ const TIMELINE_KEEP_DAYS = 30;
 export type ContextEvents = {
 	timelineAdded: (e: TimelineEntry) => void;
 	captureState: (s: CaptureState) => void;
-	petSays: (text: string, kind: "encourage" | "joke" | "break" | "nudge") => void;
+	petSays: (text: string, kind: "encourage" | "joke" | "break" | "nudge", proactive?:boolean) => void;
 	mood: (m: PetMood) => void;
 	/** 사용자가 질문 중이거나 답을 받는 중이면 펫이 먼저 말을 걸지 않는다 */
 	isChatBusy: () => boolean;
-	/** 펫·패널을 숨기고(캡처에 안 찍히게), 다시 보이게 하는 함수를 돌려준다 */
-	hideForCapture: () => Promise<() => void>;
+
 };
 
 /** 말 걸기·질문에 넘기는 화면 기록은 이 시간 안의 것만 (몇 시간 전 공부 내용을 끌어오지 않게) */
@@ -48,10 +48,14 @@ let lastFp: Uint8Array | null = null;
 let pausePoll: ReturnType<typeof setInterval> | null = null;
 let timeline: TimelineEntry[] = loadTimeline();
 let captureTimer: ReturnType<typeof setTimeout> | null = null;
-let proactiveTimer: ReturnType<typeof setTimeout> | null = null;
 let capturing = false;
-let nudgesThisHour: number[] = [];
-let lastNudgeAt = 0;
+let generation = 0;
+let focusSince = 0;
+let lastObservation = 0;
+let lastActivity: Relevance = "unknown";
+let lastWindow = "";
+const proactive = new ProactiveEngine();
+let lastInterventionId: string | null = null;
 
 function newId() {
 	return Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
@@ -76,6 +80,7 @@ function loadTimeline(): TimelineEntry[] {
 }
 
 function addEntry(e: TimelineEntry) {
+	e.project ??= store.active().id;
 	timeline.push(e);
 	if (timeline.length > MAX_TIMELINE_MEM) timeline = timeline.slice(-MAX_TIMELINE_MEM);
 	const { shotPath: _drop, ...persisted } = e;
@@ -85,7 +90,10 @@ function addEntry(e: TimelineEntry) {
 
 export function init(events: ContextEvents) {
 	ev = events;
-	scheduleProactive();
+	setInterval(() => {
+		const due = store.due(store.active().id);
+		if (due && offer("reminder", due.id, "알림 · " + due.text)) store.markNotified(due.id);
+	}, 30000);
 }
 
 export function getState(): CaptureState {
@@ -93,13 +101,14 @@ export function getState(): CaptureState {
 }
 
 export function getTimeline(): TimelineEntry[] {
-	return timeline;
+	return timeline.filter(e => (e.project ?? "default") === store.active().id);
 }
 
 /** 질문 답변용: 최근 n개의 요약 텍스트. maxAgeMs를 주면 그보다 오래된 기록은 뺀다 (타임라인 자체는 그대로) */
 export function recentSummaries(n = 20, maxAgeMs?: number): string {
 	const cutoff = maxAgeMs ? Date.now() - maxAgeMs : 0;
-	const recent = timeline.filter((e) => !e.skipped && !e.error && e.ts >= cutoff).slice(-n);
+	const recent = getTimeline().filter((e) => !e.skipped && !e.error && e.ts >= cutoff &&
+		allowedApp({app:e.app,bundle:e.bundle ?? ""}, getSettings().capture)).slice(-n);
 	if (!recent.length) return "";
 	return recent
 		.map((e) => {
@@ -110,20 +119,28 @@ export function recentSummaries(n = 20, maxAgeMs?: number): string {
 }
 
 export function start(goal: string) {
+	if (state.running) return;
+	generation++;
+	focusSince = 0;
+	lastActivity = "unknown";
+	lastWindow = "";
 	state.running = true;
 	state.paused = false;
 	lastFp = null;
 	state.goal = goal.trim();
+	state.notice = undefined;
+	state.lastCaptureAt = null;
 	state.startedAt = Date.now();
-	captureFailures = 0;
-	warnedCaptureFail = false;
 	ev?.captureState(getState());
 	ev?.mood("focus");
 	void tick(); // 바로 첫 캡처
-	scheduleProactive(); // 세션 안 간격으로
+	resumePoint();
 }
 
 export function stop() {
+	generation++;
+	state.goal = "";
+	state.notice = undefined;
 	state.running = false;
 	state.paused = false;
 	state.startedAt = null;
@@ -133,7 +150,6 @@ export function stop() {
 	captureTimer = null;
 	ev?.captureState(getState());
 	ev?.mood("idle");
-	scheduleProactive(); // 세션 밖 간격으로
 }
 
 /** 입력이 없으면(영상 시청, 자리 비움) 간격을 늘려서 캡처와 요약 호출을 줄인다 */
@@ -146,6 +162,7 @@ function scheduleNext(idle = false) {
 }
 
 function pauseUntilActive(reason: "idle" | "lock") {
+	focusSince = 0;
 	state.paused = true;
 	ev?.captureState(getState());
 	ev?.mood("idle");
@@ -172,14 +189,13 @@ function pauseUntilActive(reason: "idle" | "lock") {
 			lastFp = null;
 			ev?.captureState(getState());
 			ev?.mood("focus");
-			if (!ev?.isChatBusy()) ev?.petSays("다시 왔네! 기록 다시 시작할게.", "encourage");
+			resumePoint();
 			void tick();
 		}
 	}, 5_000);
 }
 
-let captureFailures = 0;
-let warnedCaptureFail = false;
+
 
 async function tick() {
 	if (!state.running || state.paused) return;
@@ -189,49 +205,55 @@ async function tick() {
 	let idle = false;
 	try {
 		const s = getSettings();
+		const epoch = generation;
+		const project = store.active().id;
 		if (screenLocked()) {
 			paused = true;
 			pauseUntilActive("lock");
 			return;
 		}
-		const app = frontmostApp();
-		const base = { id: newId(), ts: Date.now(), app, summary: "", activity: "other" as Activity, keyTerms: [] };
+		const target = await allowedWindow();
+		if (epoch !== generation) return;
+		if (!target) {
+			state.notice = s.capture.allowedApps.length ? "기록 가능한 허용 앱의 앞 창을 기다리고 있어요. 화면 기록 권한도 확인해 주세요." : "설정에서 자동 기록을 허용할 앱을 먼저 지정해 주세요.";
+			ev?.captureState(getState());
+			focusSince = 0;
+			lastFp = null;
+			if (idleSeconds() >= s.capture.autoPauseMin * 60) { paused = true; pauseUntilActive("idle"); }
+			return;
+		}
+		const { app, bundle } = target;
+		const base = { id: newId(), ts: Date.now(), project, bundle, app, summary: "", activity: "other" as Activity, keyTerms: [] };
 		const idleSec = idleSeconds();
 		idle = idleSec > s.capture.idleSkipSec;
 
-		const excluded = s.capture.excludedApps.find((x) => x && app.toLowerCase().includes(x.toLowerCase()));
-		if (excluded) {
-			addEntry({ ...base, relevance: "unknown", summary: `제외 앱 사용 중 (${app})`, skipped: "excluded" });
-			return;
-		}
-		const shot = await captureScreen();
+		const shot = await captureScreen(target);
 		if (!shot) {
-			addEntry({ ...base, relevance: "unknown", summary: "캡처 실패 (화면 기록 권한 확인)", skipped: "no-permission" });
-			captureFailures++;
-			// 연속으로 실패하면 타임라인에만 남기지 말고 펫이 직접 알려 준다 (세션마다 한 번)
-			if (captureFailures >= 3 && !warnedCaptureFail) {
-				warnedCaptureFail = true;
-				ev?.mood("error");
-				ev?.petSays(
-					"화면 캡처가 계속 실패하고 있어. 화면 기록 권한이 꺼진 것 같아 → 시스템 설정 → 개인정보 보호 및 보안 → 화면 및 시스템 오디오 녹음에서 Inky를 껐다 켜고 앱을 다시 실행해 줘.",
-					"nudge",
-				);
+			if (epoch===generation) {
+				state.notice="로컬 검사를 통과한 창 이미지를 얻지 못해 이번 기록을 건너뛰었어요.";
+				ev?.captureState(getState());
 			}
-			return;
+			lastFp = null; focusSince = 0; return;
 		}
-		captureFailures = 0;
+		const permitted = () => epoch === generation && allowedApp(target,getSettings().capture) && !screenLocked();
+		if (!permitted()) { deleteShot(shot.path); return; }
 
 		// 화면 변화 비교
 		const fp = await fingerprint(shot.path);
 		const diff = fingerprintDiff(fp, lastFp);
-		const same = diff < SAME_SCREEN_DIFF;
+		if (!permitted()) { deleteShot(shot.path); return; }
+		const same = diff < SAME_SCREEN_DIFF && lastWindow === bundle + target.id;
+		lastWindow = bundle + target.id;
 		if (fp) lastFp = fp;
 
 		if (same) {
 			// 같은 화면: 저장하지 않고 직전 기록이 이어진 것으로 처리 (요약 호출도 안 함)
 			deleteShot(shot.path);
 			const prev = timeline[timeline.length - 1];
-			if (prev && !prev.skipped) prev.repeats = (prev.repeats ?? 0) + 1;
+			if (prev && !prev.skipped && !prev.error) {
+				prev.repeats = (prev.repeats ?? 0) + 1;
+				if (!idle) observe(prev.relevance, shot.ts);
+			}
 			// 입력도 화면 변화도 없이 autoPauseMin이 지나면 자동 일시정지
 			if (idleSec >= s.capture.autoPauseMin * 60) {
 				paused = true;
@@ -241,6 +263,7 @@ async function tick() {
 		}
 
 		// 입력은 없지만 화면이 바뀌는 경우(강의 영상 등)는 계속 기록한다
+		state.notice = undefined;
 		state.lastCaptureAt = shot.ts;
 		ev?.captureState(getState());
 
@@ -250,22 +273,32 @@ async function tick() {
 		}
 		try {
 			const { sensitive, ...parsed } = await summarize(shot.path, app, idle);
+			if (!permitted()) { deleteShot(shot.path); return; }
 			if (sensitive) {
 				// 민감한 화면: 스크린샷을 바로 지우고 경로도 남기지 않는다
 				deleteShot(shot.path);
-				addEntry({ ...base, ts: shot.ts, ...parsed, summary: "민감한 화면(내용 생략)", keyTerms: [] });
+				addEntry({ ...base, ts: shot.ts, relevance:"unknown", skipped:"sensitive", summary: "민감한 화면(내용 생략)", keyTerms: [] });
 			} else {
 				addEntry({ ...base, ts: shot.ts, shotPath: shot.path, ...parsed });
+				if (!idle) {
+					observe(parsed.relevance, shot.ts);
+					const words=parsed.keyTerms.filter(term=>term.trim().length>=3);
+					const today=new Date(); today.setHours(0,0,0,0);
+					if (words.length) {
+						const note=store.memories(project,words.join(" "),4).find(m=>m.ts<today.getTime() && m.kind==="project");
+						if (note) offer("revisit","revisit-"+note.id,"이 주제로 남긴 메모가 있어요. "+note.text.slice(0,150));
+					}
+				}
 			}
-			maybeNudge();
-		} catch (err) {
+		} catch {
+			deleteShot(shot.path);
+			if (!permitted()) return;
 			addEntry({
 				...base,
 				ts: shot.ts,
-				shotPath: shot.path,
 				relevance: "unknown",
 				summary: "요약 실패",
-				error: String(err).slice(0, 200),
+				error: "모델 응답을 확인할 수 없어요.",
 			});
 		}
 	} finally {
@@ -282,11 +315,7 @@ async function summarize(
 	app: string,
 	idle: boolean,
 ): Promise<Pick<TimelineEntry, "summary" | "activity" | "relevance" | "keyTerms"> & { sensitive: boolean }> {
-	const prev = timeline
-		.filter((e) => !e.skipped && !e.error)
-		.slice(-3)
-		.map((e) => `- ${e.summary}`)
-		.join("\n");
+	const prev = recentSummaries(3,RECENT_CONTEXT_MS);
 	const goal = state.goal || "(목표를 정하지 않음. 화면을 보고 공부/연구 중인지 판단)";
 	const text = await complete("summary", {
 		system:
@@ -325,173 +354,63 @@ async function summarize(
 
 // ---------- 펫이 먼저 말 걸기 ----------
 
-/** 최근 8분 중 5분 이상 off_task면 부드럽게 복귀 제안 (시간당 최대 3회, 10분 쿨다운) */
-function maybeNudge() {
-	if (!state.running || ev?.isChatBusy()) return;
-	const now = Date.now();
-	nudgesThisHour = nudgesThisHour.filter((t) => now - t < 3_600_000);
-	if (nudgesThisHour.length >= 3 || now - lastNudgeAt < 10 * 60_000) return;
-	const interval = getSettings().capture.intervalSec * 1000;
-	const window = timeline.filter((e) => now - e.ts <= Math.max(8 * 60_000, interval * 8));
-	const count = (arr: TimelineEntry[]) => arr.reduce((a, e) => a + 1 + (e.repeats ?? 0), 0);
-	const off = count(window.filter((e) => e.relevance === "off_task"));
-	if (count(window) >= 5 && off >= 5) {
-		const anchor = [...timeline].reverse().find((e) => e.relevance === "on_task");
-		lastNudgeAt = now;
-		nudgesThisHour.push(now);
-		void speak("nudge", anchor ? `복귀 지점: ${anchor.summary}` : "");
-	}
+export function invalidateCapture() {
+	generation++;
+	lastFp = null;
+	focusSince = 0;
+	lastActivity = "unknown";
+	lastInterventionId = null;
 }
 
-function scheduleProactive() {
-	if (proactiveTimer) clearTimeout(proactiveTimer);
+export function offer(kind: Intervention, key: string, line: string) {
 	const p = getSettings().proactive;
-	// 세션 밖에서는 더 긴 간격 (기본 20~40분)
-	const lo = state.running ? p.minIntervalMin : p.offMinIntervalMin;
-	const hi = state.running ? p.maxIntervalMin : p.offMaxIntervalMin;
-	const min = Math.max(3, lo);
-	const max = Math.max(min, hi);
-	const delay = (min + Math.random() * (max - min)) * 60_000;
-	proactiveTimer = setTimeout(() => {
-		void proactiveTick().finally(scheduleProactive);
-	}, delay);
+	if (!ev || !p.enabled || !proactive.offer(kind,key,{
+		enabled:p.enabled, busy:ev.isChatBusy(), away:state.paused || screenLocked() || idleSeconds()>300,
+		focused:state.running && lastActivity==="on_task", quietUntil:p.quietUntil,
+		inSession:state.running, outsideSession:p.offSession, intervalMin:state.running?p.minIntervalMin:p.offMinIntervalMin,
+	})) return false;
+	lastInterventionId = key;
+	ev.petSays(line,kind==="focus"?"break":kind==="nudge"?"nudge":"encourage",true);
+	return true;
 }
 
-/** 설정이 바뀌면 다음 말 걸기 시점을 다시 잡는다 */
-export function rescheduleProactive() {
-	scheduleProactive();
+export function dismissSuggestion() {
+	if (!lastInterventionId) return;
+	lastInterventionId = null;
+	const s = getSettings();
+	saveSettings({...s, proactive:{...s.proactive, quietUntil:Date.now()+3600000}});
 }
 
-type SpeakKind = "encourage" | "joke" | "break" | "nudge";
-
-/** 지금 말을 걸면 안 되는 이유 (없으면 null). 화면을 찍기 전에 확인한다 */
-function proactiveBlock(): string | null {
-	if (ev?.isChatBusy()) return "chat-busy";
-	if (screenLocked()) return "locked";
-	if (idleSeconds() > 5 * 60) return "idle";
-	if (!hasScreenPermission()) return "no-permission";
-	const app = frontmostApp();
-	const excluded = getSettings().capture.excludedApps.find((x) => x && app.toLowerCase().includes(x.toLowerCase()));
-	if (excluded) return "excluded-app";
-	return null;
+function resumePoint() {
+	const project = store.active();
+	const note = store.memories(project.id,"",8).find(m => m.kind==="project" || m.kind==="episode");
+	if (note) offer("resume","resume-"+note.id,"지난 작업에서 남긴 메모가 있어요. "+note.text.slice(0,150));
 }
 
-let oneOffBusy = false;
-
-/** 말 걸기용으로 지금 화면을 한 장 찍는다. 타임라인·세션 통계에는 넣지 않고, 다 쓰면 바로 지운다 */
-async function captureOneOff(): Promise<string | null> {
-	if (oneOffBusy || !ev) return null;
-	oneOffBusy = true;
-	let restore: (() => void) | null = null;
-	try {
-		restore = await ev.hideForCapture();
-		const shot = await captureScreen(); // screencapture + sips -Z 1568
-		return shot?.path ?? null;
-	} catch (err) {
-		console.error("[proactive] 캡처 실패", err);
-		return null;
-	} finally {
-		restore?.();
-		oneOffBusy = false;
+function observe(relevance: Relevance, now: number) {
+	lastActivity = relevance;
+	const focused = relevance==="on_task" || relevance==="related";
+	if (!focused || now-lastObservation > getSettings().capture.intervalSec*2200) focusSince = 0;
+	lastObservation = now;
+	if (focused) {
+		focusSince ||= now;
+		if (now-focusSince >= 50*60000) offer("focus","focus-"+focusSince,"50분 동안 집중했어요. 잠깐 눈을 쉬어 갈까요?");
+	} else if (relevance==="off_task" && state.goal) {
+		const recent = getTimeline().filter(e=>e.ts >= Math.max(state.startedAt ?? now,now-8*60000));
+		if (recent.filter(e=>e.relevance==="off_task").length >= 5)
+			offer("nudge","nudge-"+state.startedAt,"세션 목표 ‘"+state.goal+"’로 돌아갈까요?");
 	}
 }
 
-/** 메뉴에서 바로 말 걸기 (격려 또는 농담). 지금 화면을 보고 한다 */
 export async function speakNow() {
-	const block = proactiveBlock();
-	// 직접 부른 것이니 잠금·입력 없음은 무시하지만, 대화 중이면 끼어들지 않는다
-	if (block === "chat-busy") return;
-	const kind: SpeakKind = getSettings().proactive.jokes && Math.random() < 0.4 ? "joke" : "encourage";
-	// 제외 앱이거나 권한이 없으면 화면 없이 가볍게 한마디만
-	const canLook = block !== "excluded-app" && block !== "no-permission";
-	await speakWithFreshShot(kind, "", canLook, "menu");
-}
-
-async function proactiveTick() {
-	const p = getSettings().proactive;
-	if (!p.enabled) return;
-	if (!state.running && !p.offSession) return;
-	const block = proactiveBlock();
-	if (block) {
-		appLog(`proactive skip reason=${block} session=${state.running}`);
-		return;
-	}
-	const minutes = state.startedAt ? (Date.now() - state.startedAt) / 60_000 : 0;
-	let kind: SpeakKind;
-	if (state.running && minutes > 50 && Math.random() < 0.6) kind = "break";
-	else if (p.jokes && Math.random() < 0.35) kind = "joke";
-	else kind = "encourage";
-	await speakWithFreshShot(kind, "", true, "timer");
-}
-
-/** 지금 화면을 찍어 넘기고, 말한 뒤에는 바로 지운다 */
-async function speakWithFreshShot(kind: SpeakKind, extra: string, look: boolean, via: string) {
-	const s = getSettings();
-	const shot = look && supportsVision("summary", s) ? await captureOneOff() : null;
-	appLog(`proactive ${via} kind=${kind} session=${state.running} shot=${shot ? "captured" : "none"}`);
-	try {
-		await speak(kind, extra, shot);
-	} finally {
-		if (shot) {
-			deleteShot(shot);
-			appLog(`proactive shot deleted=${!existsSync(shot)}`);
-		}
-	}
-}
-
-async function speak(kind: SpeakKind, extra: string, shotPath: string | null = null) {
-	const s = getSettings();
-	const minutes = state.startedAt ? Math.round((Date.now() - state.startedAt) / 60_000) : 0;
-	const now = shotPath ? "첨부한 지금 화면" : "지금 상황";
-	const ask: Record<SpeakKind, string> = {
-		encourage: `${now}을 보고, 사용자가 바로 지금 하는 일에 맞춘 짧은 격려나 가벼운 한마디를 해줘. 막연한 칭찬 말고 화면에 보이는 것을 구체적으로 짚어서.`,
-		joke: `${now}에 보이는 것과 관련된 짧고 가벼운 농담이나 재밌는 사실 하나를 건네줘. 썰렁해도 괜찮아. 하던 일의 흐름을 끊지 않게 한 문장.`,
-		break: `사용자가 ${minutes}분째 집중하고 있어. ${shotPath ? "지금 화면을 살짝 짚으면서 " : ""}잠깐 스트레칭이나 물 마시기를 권하는 한마디를 해줘.`,
-		nudge:
-			"사용자가 몇 분째 목표와 무관한 화면에 있어. 꾸짖지 말고, 아까 하던 지점을 구체적으로 짚으면서 돌아갈지 부드럽게 물어봐.",
-	};
-	// 세션 중에도 최근 15분 기록만. 세션 밖이면 기록을 아예 넘기지 않는다 (지금 화면만 보고 말한다)
-	const recent = state.running ? recentSummaries(8, RECENT_CONTEXT_MS) : "";
-	try {
-		ev?.mood("thinking");
-		const text = await complete("summary", {
-			system: [
-				...personaLines(currentCharacter()),
-				state.running
-					? "지금은 사용자의 공부를 옆에서 응원하는 한마디를 건넨다."
-					: "지금은 사용자가 컴퓨터로 하는 일을 옆에서 보다가 가볍게 한마디 건넨다. 공부 중이라고 가정하지 않는다.",
-				s.tone === "banmal" ? "반말로 친근하게 말한다." : "존댓말로 다정하게 말한다.",
-				"말풍선에 들어갈 한두 문장만 출력한다. 따옴표나 머리말 없이 본문만.",
-				"퀴즈를 내거나 학습 내용을 확인하는 질문은 하지 않는다. 죄책감을 주는 표현은 쓰지 않는다.",
-				...(shotPath
-					? [
-							"첨부한 스크린샷은 바로 지금 사용자의 화면이다. 이 화면에 반응한다. 예전에 하던 일이나 몇 시간 전 내용은 꺼내지 않는다.",
-							"화면에 비밀번호, 은행·결제 정보, 개인 메시지 같은 민감한 내용이 보이면 그 내용은 전혀 언급하지 말고 일반적인 다정한 한마디만 한다.",
-						]
-					: ["화면을 볼 수 없으니 화면 내용을 지어내지 말고 일반적인 다정한 한마디를 한다."]),
-			].join("\n"),
-			history: [],
-			images: shotPath ? [shotPath] : [],
-			maxTokens: 200,
-			userText: [
-				state.running ? `세션 목표: ${state.goal || "(정하지 않음)"}` : "",
-				state.running ? `세션 진행: ${minutes}분` : "공부 세션은 시작하지 않은 상태",
-				recent ? `최근 15분 화면 기록 (참고만):\n${recent}` : "",
-				shotPath ? "[지금 화면 스크린샷 1장 첨부]" : "",
-				extra,
-				"",
-				ask[kind],
-			]
-				.filter(Boolean)
-				.join("\n"),
-		});
-		const line = text.trim().replace(/^["“]|["”]$/g, "");
-		if (line) ev?.petSays(line, kind);
-		ev?.mood(kind === "nudge" ? "idle" : "happy");
-		setTimeout(() => ev?.mood(state.running ? "focus" : "idle"), 2500);
-	} catch (err) {
-		console.error("[proactive] 말 걸기 실패", err);
-		appLog(`proactive speak failed: ${String(err).slice(0, 120)}`);
-		ev?.mood(state.running ? "focus" : "idle");
-	}
+	if (!ev || ev.isChatBusy() || screenLocked()) return;
+	const epoch = generation;
+	const text = await complete("summary", {
+		system:personaLines(currentCharacter()).join("\n"),
+		history:[], images:[], maxTokens:150,
+		userText: [getSettings().tone==="banmal"?"반말":"존댓말",
+			getSettings().proactive.jokes?"격려나 가벼운 농담 한 문장.":"격려 한 문장.",
+			"기록이 없으면 화면 내용을 추측하지 마.",recentSummaries(3,RECENT_CONTEXT_MS)].join("\n"),
+	}).catch(() => "");
+	if (epoch===generation && text.trim() && !ev.isChatBusy() && !screenLocked()) ev.petSays(text.trim(),"encourage");
 }

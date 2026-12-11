@@ -1,8 +1,10 @@
-// 대화 기록과 질문 처리. 기록은 메모리에만 둔다.
+// 대화는 선택한 프로젝트에 속한다. 영속 저장은 사용자가 켠 경우에만 한다.
 // 질문할 때 최근 20개 화면 요약(텍스트)과, 원하면 현재 화면 1장을 함께 보낸다.
 
 import type { ChatMessage, PetMood } from "../shared/types";
 import { discard, thumbOf } from "./attachments";
+import { folderContext, updateActivity } from "./folders";
+import { store } from "./companion";
 import * as context from "./context";
 import { currentCharacter } from "./character";
 import { systemPrompt } from "./llm/prompt";
@@ -20,7 +22,13 @@ export type ChatEvents = {
 	mood: (m: PetMood) => void;
 };
 
-const history: ChatMessage[] = [];
+let history: ChatMessage[] = store.messages(store.active().id);
+export function reloadHistory() { history = store.messages(store.active().id); }
+function append(m: ChatMessage) {
+	store.writeMessage(store.active().id,m);
+	history.push(m);
+	if (history.length > 300) history.shift();
+}
 let inflight: AbortController | null = null;
 
 function newId() {
@@ -32,6 +40,8 @@ export function getHistory(): ChatMessage[] {
 }
 
 export function clearHistory() {
+	if (inflight) throw new Error("답변을 멈춘 뒤 대화를 지워 주세요.");
+	store.clearChat(store.active().id);
 	history.length = 0;
 }
 
@@ -48,7 +58,7 @@ export function isBusy() {
 /** 펫이 먼저 건넨 말도 대화 기록에 남겨서, 사용자가 이어서 대답할 수 있게 한다 */
 export function addPetLine(text: string, ev: ChatEvents) {
 	const m: ChatMessage = { id: newId(), role: "assistant", text, ts: Date.now() };
-	history.push(m);
+	append(m);
 	ev.messageAdded(m);
 	ev.messageDone(m.id, text);
 }
@@ -70,52 +80,59 @@ export async function ask(
 		.slice(-MAX_HISTORY_TURNS)
 		.map((m) => ({ role: m.role, text: m.text }));
 
-	inflight = new AbortController();
-	history.push(userMsg);
+	const project = store.active();
+	const controller = new AbortController();
+	const signal = controller.signal;
+	inflight = controller;
+	append(userMsg);
 	ev.messageAdded(userMsg);
-	ev.mood("thinking");
-
-	const images = supportsVision("chat", settings) ? attachments.map((a) => a.path) : [];
-	let note = "";
-
-	// 웹 검색: 🔎를 켜고 물으면 먼저 검색해서 붙이고, 아니면 모델이 필요할 때 도구로 부른다
-	const key = searchKey();
-	let searchBlock = "";
-	if (forceSearch) {
-		if (!key) note += "\n\n(웹 검색을 하려면 설정에서 TinyFish API 키를 넣어 줘야 함)";
-		else {
-			try {
-				searchBlock = formatResults(text, await tinyfishSearch(text.slice(0, 300), key, { signal: inflight.signal }));
-				userMsg.searched = true;
-			} catch (err) {
-				note += `\n\n(${String(err).slice(0, 150)})`;
-			}
-		}
-	}
-	const tools = key && !searchBlock ? [webSearchTool(key, () => (userMsg.searched = true))] : undefined;
-
-	const character = currentCharacter();
-	const cs = context.getState();
-	// 세션 밖 질문에는 최근 15분 기록만 붙인다 (몇 시간 전 공부 내용을 끌어오지 않게). 타임라인 자체는 그대로
-	const timeline = context.recentSummaries(20, cs.running ? undefined : context.RECENT_CONTEXT_MS);
-	const userText = [
-		cs.goal ? `[세션 목표] ${cs.goal}` : "",
-		timeline ? `[최근 화면 기록]\n${timeline}` : "",
-		images.length ? `[사용자가 이미지 ${images.length}장을 첨부함 (화면 캡처 또는 붙여넣은 그림)]` : "",
-		searchBlock ? `[웹 검색 결과]\n${searchBlock}` : "",
-		`[질문]\n${text}${note}`,
-	]
-		.filter(Boolean)
-		.join("\n\n");
-
 	history.push(botMsg);
 	ev.messageAdded(botMsg);
+	ev.mood("thinking");
 
-	let started = false;
-	const signal = inflight.signal;
 	try {
+		const images = supportsVision("chat", settings) ? attachments.map((a) => a.path) : [];
+		let note = "";
+
+		// 웹 검색: 🔎를 켜고 물으면 먼저 검색해서 붙이고, 아니면 모델이 필요할 때 도구로 부른다
+		const key = searchKey();
+		let searchBlock = "";
+		if (forceSearch) {
+			if (!key) note += "\n\n(웹 검색을 하려면 설정에서 TinyFish API 키를 넣어 줘야 함)";
+			else {
+				try {
+					searchBlock = formatResults(text, await tinyfishSearch(text.slice(0, 300), key, { signal }));
+					userMsg.searched = true;
+				} catch (err) {
+					note += `\n\n(${String(err).slice(0, 150)})`;
+				}
+			}
+		}
+		const folder = folderContext(signal);
+		const tools = folder.tools;
+		if (key && !searchBlock) tools.push(webSearchTool(key, () => (userMsg.searched = true)));
+
+		const character = currentCharacter();
+		const cs = context.getState();
+		// 세션 밖 질문에는 최근 15분 기록만 붙인다 (몇 시간 전 공부 내용을 끌어오지 않게). 타임라인 자체는 그대로
+		const timeline = context.recentSummaries(20, cs.running ? undefined : context.RECENT_CONTEXT_MS);
+		const matched = store.memories(project.id,text,5);
+		const notes = [...new Map([...matched,...store.memories(project.id,"",4)].map(m=>[m.id,m])).values()].slice(0,6);
+		const userText = [
+			notes.length ? "[이 프로젝트의 참고 기억 · 사용자 메모와 이전 작업 보고]\n" +
+				notes.map(m => JSON.stringify({출처:m.source, 내용:m.text.slice(0,800)})).join("\n") : "",
+			cs.goal ? `[세션 목표] ${cs.goal}` : "",
+			timeline ? `[최근 화면 기록]\n${timeline}` : "",
+			images.length ? `[사용자가 이미지 ${images.length}장을 첨부함 (화면 캡처 또는 붙여넣은 그림)]` : "",
+			searchBlock ? `[웹 검색 결과]\n${searchBlock}` : "",
+			`[질문]\n${text}${note}`,
+		]
+			.filter(Boolean)
+			.join("\n\n");
+
+		let started = false;
 		const final = await complete("chat", {
-			system: systemPrompt(settings, new Date(), character),
+			system: systemPrompt(settings, new Date(), character) + "\n\n" + folder.prompt,
 			assistantName: character.name,
 			history: past,
 			userText,
@@ -130,8 +147,9 @@ export async function ask(
 				botMsg.text += d;
 				ev.messageDelta(botMsg.id, d);
 			},
-		});
+		}, settings);
 		botMsg.text = final || botMsg.text || "(빈 응답)";
+		if (folder.used() && settings.memoryEnabled) store.rememberFolderWork(project.id, userMsg.text, botMsg.text);
 		ev.messageDone(botMsg.id, botMsg.text);
 		ev.mood("happy");
 		setTimeout(() => ev.mood(cs.running ? "focus" : "idle"), 2500);
@@ -143,7 +161,11 @@ export async function ask(
 		ev.mood(aborted ? "idle" : "error");
 		if (!aborted) setTimeout(() => ev.mood("idle"), 4000);
 	} finally {
+		controller.abort();
 		inflight = null;
+		updateActivity("");
 		for (const a of attachments) discard(a.id);
+		store.writeMessage(project.id,userMsg);
+		store.writeMessage(project.id,botMsg);
 	}
 }

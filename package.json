@@ -1,6 +1,6 @@
 {
 	"name": "study-pet",
-	"version": "0.0.1",
+	"version": "0.2.1",
 	"private": true,
 	"type": "module",
 	"description": "데스크톱 학습 동반자 펫 (Electrobun)",

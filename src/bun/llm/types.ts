@@ -1,6 +1,6 @@
 export type HistoryTurn = { role: "user" | "assistant"; text: string };
 
-/** 모델이 부를 수 있는 앱 도구 (지금은 웹 검색만) */
+/** 모델이 부를 수 있는 앱 도구 */
 export type AppTool = {
 	name: string;
 	description: string;

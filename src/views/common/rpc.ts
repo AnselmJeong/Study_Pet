@@ -27,6 +27,8 @@ const rpc = Electroview.defineRPC<StudyPetRPC>({
 	handlers: {
 		requests: {},
 		messages: {
+			projectChanged: (p) => emit("projectChanged",p),
+			foldersChanged: (p) => emit("foldersChanged",p),
 			messageAdded: (p) => emit("messageAdded", p),
 			messageDelta: (p) => emit("messageDelta", p),
 			messageDone: (p) => emit("messageDone", p),

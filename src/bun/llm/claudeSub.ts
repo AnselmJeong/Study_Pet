@@ -110,6 +110,7 @@ export async function claudeComplete(
 ): Promise<string> {
 	const abortController = new AbortController();
 	const onAbort = () => abortController.abort();
+	req.signal?.throwIfAborted();
 	req.signal?.addEventListener("abort", onAbort);
 
 	const exe = resolveExecutable(cfg);
@@ -118,13 +119,13 @@ export async function claudeComplete(
 		options: {
 			model: req.model || cfg.chatModel || "sonnet",
 			systemPrompt: req.system,
-			tools: [], // 내장 도구(Bash, Edit 등) 전부 끔: 답변만 한다
-			// 앱 도구(웹 검색)가 있으면 그것만 허용하고, 검색 후 답할 수 있게 턴을 몇 번 더 준다
+			tools: [], // 내장 도구(Bash, Edit 등) 전부 끔
+			// 앱이 제공하는 도구만 현재 대화에 노출한다
 			...(req.tools?.length
 				? {
 						mcpServers: { [MCP_NAME]: mcpFor(req.tools) },
 						allowedTools: req.tools.map((t) => `mcp__${MCP_NAME}__${t.name}`),
-						maxTurns: 5,
+						maxTurns: 16,
 					}
 				: { maxTurns: 1 }),
 			persistSession: false,
