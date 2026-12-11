@@ -156,3 +156,41 @@ test("opening input cancels autonomous walking and focused sessions choose quiet
 	expect(focus.walk).toBeNull();
 	expect(focus.layers.at(-1)?.action).toBe("read");
 });
+
+test("pingpong states play there and back, and one-shot pingpong ends on the first frame", () => {
+	const loop: ResolvedState = { frames: ["a", "b", "c"], durations: [100, 100, 100], loop: true, pingpong: true };
+	expect([0, 100, 200, 300, 400].map((t) => frameAt(loop, t))).toEqual([0, 1, 2, 1, 0]);
+	const once: ResolvedState = { ...loop, loop: false };
+	expect(frameAt(once, 250)).toBe(2);
+	expect(frameAt(once, 5000)).toBe(0);
+});
+
+test("variants rotate after their cycles and cross-fade like any state change", () => {
+	const a: ResolvedState = { frames: ["a1", "a2"], durations: [100, 100], loop: true, cycles: [2, 2] };
+	const b: ResolvedState = { frames: ["b1"], durations: [300], loop: true, cycles: [1, 1] };
+	const idle: ResolvedState = { ...a, variants: [a, b] };
+	const c = new AnimationController(() => 0, () => 14);
+	c.update({ inputOpen: true });
+	c.setPack({ ...pack, states: { idle } });
+	let frame = c.advance(0);
+	expect(frame.layers.at(-1)?.state?.frames[0]).toBe("a1");
+	frame = advance(c, 390);
+	expect(frame.layers).toHaveLength(1);
+	frame = c.advance(20);
+	expect(frame.layers).toHaveLength(2);
+	expect(frame.layers.at(-1)?.variant).toBe(1);
+	expect(frame.layers.at(-1)?.state?.frames[0]).toBe("b1");
+	frame = advance(c, 300);
+	expect(frame.layers.at(-1)?.variant).toBe(0);
+});
+
+test("happy and error moods add a short bounce or wiggle on top of breathing", () => {
+	const c = controller();
+	advance(c, 500);
+	c.update({ mood: "happy" });
+	const ys: number[] = [];
+	for (let i = 0; i < 60; i++) ys.push(parseFloat(c.advance(16).variables["--body-y"]));
+	expect(Math.min(...ys)).toBeLessThan(-3);
+	const settled = advance(c, 3000);
+	expect(Math.abs(parseFloat(settled.variables["--body-y"]))).toBeLessThan(1.5);
+});

@@ -1,7 +1,7 @@
 @import "tailwindcss";
 
 .pet-animation { pointer-events: none; position: relative; padding: 12px 10px 4px; }
-.pet-motion { transform-origin: 50% 94%; transform: translateY(var(--body-y, 0px)) rotate(var(--body-tilt, 0deg)) scale(var(--body-sx, 1), var(--body-sy, 1)); }
+.pet-motion { transform-origin: 50% 94%; transform: translate(var(--body-x, 0px), var(--body-y, 0px)) rotate(var(--body-tilt, 0deg)) scale(var(--body-sx, 1), var(--body-sy, 1)); }
 .pet-layers { display: grid; align-items: end; justify-items: center; }
 .pet-layer { grid-area: 1 / 1; min-width: 0; }
 .inky { display: block; }

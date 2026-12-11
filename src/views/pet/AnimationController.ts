@@ -1,4 +1,5 @@
 import {
+	frameSequence,
 	pickState,
 	stateFor,
 	type PetReaction,
@@ -32,6 +33,8 @@ export type AnimationLayer = {
 	mood: PetMood;
 	action: PetAction;
 	state: ResolvedState | null;
+	/** Which authored variant of the state is showing (pack.json variants) */
+	variant: number;
 	frame: number;
 	opacity: number;
 };
@@ -43,7 +46,18 @@ export type AnimationFrame = {
 };
 type Spring = { value: number; velocity: number };
 type Gesture = { action: PetAction; started: number; id: number; automatic: boolean; dx: number };
-type Layer = AnimationLayer & { identity: string; started: number; from: number };
+type Layer = AnimationLayer & {
+	identity: string;
+	started: number;
+	from: number;
+	/** The state as resolved, holding every variant; `state` is the variant being shown */
+	base: ResolvedState | null;
+	/** How many full cycles to play this variant before moving on to another */
+	cycles: number;
+};
+/** One-shot body motion started by a mood change (happy bounce, error wiggle) */
+type MoodShot = { kind: "happy" | "error"; started: number };
+const MOOD_SHOT_MS = { happy: 1500, error: 800 };
 const spring = (): Spring => ({ value: 0, velocity: 0 });
 const smooth = (t: number) => t * t * (3 - 2 * t);
 
@@ -75,6 +89,7 @@ export class AnimationController {
 	private layers: Layer[] = [];
 	private transitionAt = 0;
 	private walkDirection = -1;
+	private moodShot: MoodShot | null = null;
 
 	constructor(
 		private random = Math.random,
@@ -89,6 +104,7 @@ export class AnimationController {
 		this.layers = [];
 		this.gesture = null;
 		this.reaction = null;
+		this.moodShot = null;
 		this.delayAction();
 	}
 	update(context: Partial<AnimationContext>) {
@@ -105,6 +121,8 @@ export class AnimationController {
 		)
 			this.gesture = null;
 		if (!visible || dragging) this.reaction = null;
+		if (mood !== before.mood && (mood === "happy" || mood === "error"))
+			this.moodShot = { kind: mood, started: this.time };
 		if (
 			focused !== before.focused ||
 			busy !== before.busy ||
@@ -211,6 +229,8 @@ export class AnimationController {
 		}
 		if (this.reaction && this.time - this.reaction.started >= (this.reaction.kind === "pat" ? 1700 : 1900))
 			this.reaction = null;
+		if (this.moodShot && this.time - this.moodShot.started >= MOOD_SHOT_MS[this.moodShot.kind])
+			this.moodShot = null;
 		if (
 			!this.gesture &&
 			!this.reaction &&
@@ -262,15 +282,24 @@ export class AnimationController {
 		const want = stateFor(mood, action, { reaction, look: this.side });
 		const resolved = this.pack ? pickState(this.pack, want) : null;
 		const identity = resolved && this.pack ? this.pack.id + ":" + resolved.name : mood + ":" + action;
+		const base = resolved?.state ?? null;
 		const last = this.layers.at(-1);
-		if (last?.identity !== identity) {
+		let variant: number | null = null;
+		if (last?.identity !== identity) variant = this.firstVariant(base);
+		else if (this.variantDone(last)) variant = nextVariant(last.base!.variants!.length, last.variant, this.random);
+		if (variant !== null) {
+			// A new state, or the next variant of the same state, cross-fades in as a new layer
+			const state = base?.variants?.[variant] ?? base;
 			for (const layer of this.layers) layer.from = layer.opacity;
 			this.layers.push({
 				key: ++this.serial,
 				identity,
 				mood,
 				action,
-				state: resolved?.state ?? null,
+				base,
+				state,
+				variant,
+				cycles: this.pickCycles(state),
 				started: this.time,
 				frame: 0,
 				opacity: last ? 0 : 1,
@@ -283,6 +312,20 @@ export class AnimationController {
 		for (const layer of this.layers)
 			layer.opacity = layer.from + ((layer === current ? 1 : 0) - layer.from) * blend;
 		this.layers = this.layers.filter((layer) => layer === current || layer.opacity > 0.001);
+	}
+	/** Start on a random variant so the same state does not always open with the same clip */
+	private firstVariant(base: ResolvedState | null) {
+		const count = base?.variants?.length ?? 0;
+		return count > 1 ? Math.min(count - 1, Math.floor(this.random() * count)) : 0;
+	}
+	private pickCycles(state: ResolvedState | null) {
+		const [min, max] = state?.cycles ?? [1, 1];
+		return min + Math.min(max - min, Math.floor(this.random() * (max - min + 1)));
+	}
+	private variantDone(layer: Layer) {
+		if ((layer.base?.variants?.length ?? 0) < 2 || this.context.reducedMotion || !layer.state) return false;
+		const length = cycleMs(layer.state);
+		return length > 0 && this.time - layer.started >= length * layer.cycles;
 	}
 	private motion(
 		action: PetAction,
@@ -324,6 +367,11 @@ export class AnimationController {
 		y *= envelope;
 		tilt *= envelope;
 		stretch *= envelope;
+		if (this.moodShot) {
+			const t = (this.time - this.moodShot.started) / 1000;
+			if (this.moodShot.kind === "happy") y += -Math.abs(Math.sin((t * Math.PI) / 0.5)) * 6;
+			else tilt += Math.sin((t * Math.PI * 2) / 0.4) * 6;
+		}
 		if (reaction) {
 			const t = (this.time - this.reaction!.started) / 1000;
 			tilt += Math.sin(t * (reaction === "pat" ? 9 : 22)) * (reaction === "pat" ? 3 : 6) * Math.exp(-t);
@@ -342,11 +390,17 @@ export class AnimationController {
 			this.nextBlink = this.time + this.blinkDelay();
 		}
 		const blink = Math.max(0, 1 - Math.abs((this.time - this.blinkAt) / 85 - 1));
-		const breath = Math.sin(seconds * 1.85) * (this.context.focused ? 0.45 : 1);
+		const calm = this.context.focused ? 0.45 : 1;
+		const breath = Math.sin(seconds * 1.85) * calm;
+		// Slow sway from periods that do not divide each other, so the idle loop does not look repeated
+		const TAU = Math.PI * 2;
+		const sway = (0.9 * Math.sin((TAU * seconds) / 5.3) + 0.45 * Math.sin((TAU * seconds) / 2.9 + 1.7)) * calm;
+		const drift = 0.7 * Math.sin((TAU * seconds) / 7.1 + 0.4) * calm;
 		const effectAge = this.reaction ? (this.time - this.reaction.started) / 1700 : 1;
 		return {
+			"--body-x": (animateBody ? drift : 0) + "px",
 			"--body-y": (animateBody ? this.body.y.value - breath * 0.7 : 0) + "px",
-			"--body-tilt": (animateBody ? this.body.tilt.value + this.head.x.value * 2.5 : 0) + "deg",
+			"--body-tilt": (animateBody ? this.body.tilt.value + this.head.x.value * 2.5 + sway : 0) + "deg",
 			"--body-sx": String(animateBody ? 1 + breath * 0.006 - this.body.stretch.value * 0.4 : 1),
 			"--body-sy": String(animateBody ? 1 - breath * 0.006 + this.body.stretch.value : 1),
 			"--blink": String(reduced ? 1 : 1 - blink * 0.94),
@@ -361,14 +415,33 @@ export class AnimationController {
 	}
 }
 
-/** Respect authored durations, sheet counts and one-shot final frames. */
+/** The order frames play in: forward, or there and back when the state is pingpong */
+function sequence(state: ResolvedState): number[] {
+	return frameSequence(state.durations.length, !!state.pingpong, state.loop);
+}
+
+/** Length of one full cycle of a state, in ms */
+export function cycleMs(state: ResolvedState): number {
+	return sequence(state).reduce((sum, i) => sum + (state.durations[i] ?? 0), 0);
+}
+
+/** Respect authored durations, sheet counts, pingpong order and one-shot final frames. */
 export function frameAt(state: ResolvedState | null, elapsed: number): number {
 	if (!state?.durations.length) return 0;
-	const duration = state.durations.reduce((sum, value) => sum + value, 0);
+	const order = sequence(state);
+	const duration = cycleMs(state);
+	if (duration <= 0) return order[0] ?? 0;
 	let time = state.loop ? elapsed % duration : Math.min(elapsed, duration - 0.001);
-	for (let i = 0; i < state.durations.length; i++) {
+	for (const i of order) {
 		time -= state.durations[i];
 		if (time < 0) return i;
 	}
-	return state.durations.length - 1;
+	return order[order.length - 1];
+}
+
+/** Another variant, never the one just shown */
+export function nextVariant(count: number, current: number, random: () => number): number {
+	if (count <= 1) return 0;
+	const r = Math.min(count - 2, Math.floor(random() * (count - 1)));
+	return r >= current ? r + 1 : r;
 }
