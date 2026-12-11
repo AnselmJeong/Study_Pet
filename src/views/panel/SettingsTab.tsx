@@ -71,6 +71,7 @@ export function SettingsTab() {
 	const [openaiModels, setOpenaiModels] = useState<ModelInfo[]>([]);
 	const [modelMsg, setModelMsg] = useState<string | null>(null);
 	const [tests, setTests] = useState<Partial<Record<ProviderId, TestResult | "running">>>({});
+	const [saveError,setSaveError]=useState("");
 	const [saved, setSaved] = useState(false);
 	const [screenOk, setScreenOk] = useState<boolean | null>(null);
 
@@ -113,7 +114,9 @@ export function SettingsTab() {
 			openai: openaiKey.trim() ? openaiKey : undefined,
 			tinyfish: tinyfishKey.trim() ? tinyfishKey : undefined,
 		};
-		const next = await api.saveSettings({ settings: s!, apiKeys: k });
+		setSaveError("");
+		const next = await api.saveSettings({ settings: s!, apiKeys: k }).catch(e=>{setSaveError(String(e));return null;});
+		if (!next) return;
 		setS(next);
 		setClaudeKey("");
 		setOpenaiKey("");
@@ -260,7 +263,14 @@ export function SettingsTab() {
 				<TestLine provider="openai-compat" />
 			</Section>
 
+			<Section title="기억 저장">
+				<label className="flex items-center gap-2"><input type="checkbox" checked={s.memoryEnabled} onChange={e=>patch(d=>{d.memoryEnabled=e.target.checked;})}/>대화와 프로젝트 기억을 이 Mac에 저장</label>
+				<p className="text-xs text-slate-500">대화 텍스트, 프로젝트 메모, 폴더 작업 보고을 다음 실행에서 이어갈 수 있어요. 끄면 기존 저장소를 닫고 임시 세션을 시작해요. 다시 켜면 저장된 프로젝트를 열어요.</p>
+			</Section>
 			<Section title="화면 기록">
+				<Field label="자동 기록을 허용할 앱" hint="앱 이름 또는 번들 ID를 쉼표로 구분하세요. 빈 목록이면 자동으로 수집하지 않아요. 허용된 앱의 앞 창만 로컬 민감 정보 검사 후 요약 모델에 보내요.">
+					<input value={s.capture.allowedApps.join(",")} placeholder="예: 미리보기, com.apple.dt.Xcode" onChange={e=>patch(d=>{d.capture.allowedApps=e.target.value.split(",");})} className={inputCls}/>
+				</Field>
 				<div className="grid grid-cols-3 gap-2">
 					<Field label="기록 간격 (초)">
 						<input type="number" min={20} value={s.capture.intervalSec} onChange={(e) => patch((d) => (d.capture.intervalSec = Number(e.target.value)))} className={inputCls} />
@@ -288,8 +298,8 @@ export function SettingsTab() {
 				</p>
 				<Field label="기록하지 않을 앱 (쉼표로 구분)">
 					<input
-						value={s.capture.excludedApps.join(", ")}
-						onChange={(e) => patch((d) => (d.capture.excludedApps = e.target.value.split(",").map((x) => x.trim()).filter(Boolean)))}
+						value={s.capture.excludedApps.join(",")}
+						onChange={(e) => patch((d) => (d.capture.excludedApps = e.target.value.split(",")))}
 						className={inputCls}
 					/>
 				</Field>
@@ -350,35 +360,13 @@ export function SettingsTab() {
 			<Section title={`${character.name}의 말 걸기`}>
 				<label className="flex items-center gap-2">
 					<input type="checkbox" checked={s.proactive.enabled} onChange={(e) => patch((d) => (d.proactive.enabled = e.target.checked))} />
-					가끔 먼저 격려하거나 말 걸기
+					작업 재개, 휴식, 알림 시간에 제안 받기
 				</label>
-				<label className="flex items-center gap-2">
-					<input type="checkbox" checked={s.proactive.jokes} onChange={(e) => patch((d) => (d.proactive.jokes = e.target.checked))} />
-					농담도 섞기
-				</label>
-				<div className="grid grid-cols-2 gap-2">
-					<Field label="공부 중 최소 간격 (분)">
-						<input type="number" min={3} value={s.proactive.minIntervalMin} onChange={(e) => patch((d) => (d.proactive.minIntervalMin = Number(e.target.value)))} className={inputCls} />
-					</Field>
-					<Field label="공부 중 최대 간격 (분)">
-						<input type="number" min={3} value={s.proactive.maxIntervalMin} onChange={(e) => patch((d) => (d.proactive.maxIntervalMin = Number(e.target.value)))} className={inputCls} />
-					</Field>
-				</div>
-				<label className="flex items-center gap-2">
-					<input type="checkbox" checked={s.proactive.offSession} onChange={(e) => patch((d) => (d.proactive.offSession = e.target.checked))} />
-					공부 중이 아닐 때도 화면 보고 한마디
-				</label>
-				{s.proactive.offSession && (
-					<div className="grid grid-cols-2 gap-2">
-						<Field label="세션 밖 최소 간격 (분)">
-							<input type="number" min={5} value={s.proactive.offMinIntervalMin} onChange={(e) => patch((d) => (d.proactive.offMinIntervalMin = Number(e.target.value)))} className={inputCls} />
-						</Field>
-						<Field label="세션 밖 최대 간격 (분)">
-							<input type="number" min={5} value={s.proactive.offMaxIntervalMin} onChange={(e) => patch((d) => (d.proactive.offMaxIntervalMin = Number(e.target.value)))} className={inputCls} />
-						</Field>
-					</div>
-				)}
-				<p className="text-[11px] text-slate-400">말을 걸 때마다 지금 화면을 한 장 찍어 보고 바로 지운다. 기록(타임라인)에는 남기지 않는다. 화면이 잠겼거나, 5분 넘게 입력이 없거나, 제외 앱을 쓰는 중이면 건너뛴다.</p>
+				<Field label="제안 사이 최소 간격 (분)"><input type="number" min={3} value={s.proactive.minIntervalMin} onChange={e=>patch(d=>{d.proactive.minIntervalMin=Number(e.target.value);})} className={inputCls}/></Field>
+				<label className="flex items-center gap-2"><input type="checkbox" checked={s.proactive.offSession} onChange={e=>patch(d=>{d.proactive.offSession=e.target.checked;})}/>공부 세션 밖에서도 알림과 작업 완료 받기</label>
+				{s.proactive.offSession && <Field label="세션 밖 최소 간격 (분)"><input type="number" min={5} value={s.proactive.offMinIntervalMin} onChange={e=>patch(d=>{d.proactive.offMinIntervalMin=Number(e.target.value);})} className={inputCls}/></Field>}
+				<label className="flex items-center gap-2"><input type="checkbox" checked={s.proactive.jokes} onChange={e=>patch(d=>{d.proactive.jokes=e.target.checked;})}/>직접 한마디를 요청하면 농담도 포함</label>
+
 			</Section>
 
 			<Section title="캐릭터">
@@ -406,6 +394,7 @@ export function SettingsTab() {
 				<button onClick={() => save()} className="rounded-md bg-indigo-600 px-4 py-1.5 text-white">
 					저장
 				</button>
+				{saveError && <span role="alert">{saveError}</span>}
 				{saved && <span className="text-xs text-emerald-700">저장했어</span>}
 			</div>
 		</div>

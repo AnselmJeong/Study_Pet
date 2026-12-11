@@ -67,12 +67,13 @@ export function TimelineTab() {
 						</>
 					)}
 				</div>
+				{cs?.running && cs.notice && <p role="status" className="text-xs text-amber-700">{cs.notice}</p>}
 				<p className="text-xs text-slate-500">
-					오늘 기록 {today.length}분 중 공부·관련 {onTask}분. 스크린샷은 설정한 시간이 지나면 지워지고 요약만 남아.
+					오늘 기록 {today.length}건 중 공부·관련 {onTask}건. 스크린샷은 설정한 시간이 지나면 지워지고 요약만 남아.
 				</p>
 			</div>
 			<div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto p-3">
-				{list.length === 0 && <p className="mt-10 text-center text-sm text-slate-400">아직 기록이 없어. "공부 시작"을 누르면 1분마다 기록해.</p>}
+				{list.length === 0 && <p className="mt-10 text-center text-sm text-slate-400">아직 기록이 없어요. 설정에서 자동 기록을 허용할 앱을 지정한 뒤 공부 세션을 시작하세요.</p>}
 				{list.map((e) => (
 					<div key={e.id} className="flex gap-2 rounded-lg bg-white p-2 text-xs shadow-sm ring-1 ring-slate-100">
 						<span className="w-11 shrink-0 font-mono text-slate-400">

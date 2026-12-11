@@ -4,9 +4,9 @@ export default {
 	},
 	scripts: {
 		install: ["hutch", "install"],
-		start: "hutch electrobun prepare && hutch pm exec -- vite build && hutch electrobun dev",
-		dev: "hutch electrobun prepare && hutch pm exec -- vite build && hutch electrobun dev --watch",
-		build: "hutch electrobun prepare && hutch pm exec -- vite build && hutch electrobun build --env=stable",
+		start: "hutch electrobun prepare && hutch pm exec -- vite build && sh scripts/build-screen-guard.sh && hutch electrobun dev",
+		dev: "hutch electrobun prepare && hutch pm exec -- vite build && sh scripts/build-screen-guard.sh && hutch electrobun dev --watch",
+		build: "hutch electrobun prepare && hutch pm exec -- vite build && sh scripts/build-screen-guard.sh && hutch electrobun build --env=stable",
 		typecheck: "hutch electrobun prepare && hutch pm exec -- tsc --noEmit",
 	},
 };

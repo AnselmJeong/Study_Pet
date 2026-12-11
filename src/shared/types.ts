@@ -27,6 +27,7 @@ export type OpenAISettings = {
 };
 
 export type CaptureSettings = {
+	allowedApps: string[];
 	intervalSec: number;
 	maxShots: number;
 	/** 캡처하지 않을 앱 이름 (부분 일치, 대소문자 무시) */
@@ -42,18 +43,17 @@ export type CaptureSettings = {
 };
 
 export type ProactiveSettings = {
+	quietUntil: number;
 	/** 사용자가 아무것도 안 해도 펫이 가끔 격려나 농담을 건넴 */
 	enabled: boolean;
-	/** 말 거는 간격 (분), 이 범위에서 무작위 */
+	/** 세션 중 제안 사이 최소 간격 (분) */
 	minIntervalMin: number;
-	maxIntervalMin: number;
 	/** 농담 섞기 */
 	jokes: boolean;
-	/** 공부 세션이 아닐 때도 지금 화면을 한 장 찍어 보고 한마디 */
+	/** 공부 세션 밖에서도 시간 알림과 작업 완료를 알림 */
 	offSession: boolean;
-	/** 세션 밖에서 말 거는 간격 (분), 이 범위에서 무작위 */
+	/** 세션 밖에서 세션 중 제안 사이 최소 간격 (분) */
 	offMinIntervalMin: number;
-	offMaxIntervalMin: number;
 };
 
 export type SearchSettings = {
@@ -63,6 +63,7 @@ export type SearchSettings = {
 };
 
 export type AppSettings = {
+	memoryEnabled: boolean;
 	chatProvider: ProviderId;
 	summaryProvider: ProviderId;
 	claude: ClaudeSettings;
@@ -107,6 +108,8 @@ export type Activity = "reading" | "writing" | "coding" | "searching" | "video" 
 export type Relevance = "on_task" | "related" | "off_task" | "break" | "unknown";
 
 export type TimelineEntry = {
+	project?: string;
+	bundle?: string;
 	id: string;
 	ts: number;
 	app: string;
@@ -124,6 +127,7 @@ export type TimelineEntry = {
 };
 
 export type CaptureState = {
+	notice?: string;
 	running: boolean;
 	/** 입력도 화면 변화도 없어서 자동 일시정지된 상태 */
 	paused: boolean;

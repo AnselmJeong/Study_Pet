@@ -22,8 +22,7 @@ export function supportsVision(role: Role, s: AppSettings = getSettings()): bool
 	return providerFor(role, s) === "claude-sub" ? true : s.openai.vision;
 }
 
-export async function complete(role: Role, req: Omit<CompleteRequest, "model">): Promise<string> {
-	const s = getSettings();
+export async function complete(role: Role, req: Omit<CompleteRequest, "model">, s = getSettings()): Promise<string> {
 	const provider = providerFor(role, s);
 	const model = modelFor(role, s);
 	if (provider === "claude-sub") return claudeComplete(s.claude, claudeApiKey(), { ...req, model });

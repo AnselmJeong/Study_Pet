@@ -4,7 +4,7 @@ export default {
 	app: {
 		name: "Inky",
 		identifier: "dev.anselm.studypet",
-		version: "0.0.1",
+		version: "0.2.1",
 	},
 	build: {
 		mainProcess: "bun",
@@ -16,6 +16,7 @@ export default {
 			"dist/pet": "views/app/pet",
 			"dist/panel": "views/app/panel",
 			"dist/assets": "views/app/assets",
+			"dist/helpers": "helpers",
 			"assets/tray": "views/app/tray",
 		},
 		watchIgnore: ["dist/**"],

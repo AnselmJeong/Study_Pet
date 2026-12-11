@@ -1,4 +1,4 @@
-import {
+import Electrobun, {
 	ApplicationMenu,
 	BrowserView,
 	ContextMenu,
@@ -12,6 +12,10 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { StudyPetRPC } from "../shared/rpc";
 import type { ChatMessage, PetMood } from "../shared/types";
+import type { PanelTab } from "../shared/companion";
+import { changeStorage, projectView, store } from "./companion";
+import * as folders from "./folders";
+import { homedir } from "node:os";
 import * as chat from "./chat";
 import * as context from "./context";
 import { hasScreenPermission, requestScreenPermission } from "./capture";
@@ -92,14 +96,30 @@ context.init({
 		send("captureState", st);
 		updateTrayMenu();
 	},
-	petSays: (text, kind) => {
+	petSays: (text, kind, proactive) => {
 		chat.addPetLine(text, chatEvents);
-		send("petSays", { text, kind });
+		send("petSays", { text, kind, proactive });
 	},
 	mood: (mood) => send("mood", { mood }),
 	isChatBusy: () => chat.isBusy(),
-	hideForCapture: () => hideWindowsForCapture(),
+
 });
+
+folders.onFolderChange(() => send("foldersChanged", {}));
+Electrobun.events.on("before-quit", () => chat.cancel());
+
+function checkProject(project: string) {
+	if (project !== store.active().id) throw new Error("프로젝트가 변경됐어요. 다시 열어 주세요.");
+}
+function requireIdle() {
+	if (chat.isBusy()) throw new Error("답변이 끝나거나 멈춘 뒤에 변경할 수 있어요.");
+}
+function projectChanged() {
+	context.stop();
+	chat.reloadHistory();
+	send("projectChanged",{});
+	return projectView();
+}
 
 // ---------- RPC ----------
 
@@ -108,6 +128,33 @@ function makeRPC() {
 		maxRequestTime: 120_000,
 		handlers: {
 			requests: {
+				getProjects: () => projectView(),
+				createProject: ({name}) => { requireIdle(); store.create(name); return projectChanged(); },
+				setProject: ({id}) => { requireIdle(); store.select(id); return projectChanged(); },
+				listMemory: ({query}) => store.memories(store.active().id,query),
+				saveMemory: p => { checkProject(p.project); store.saveMemory(p.project,p.kind,p.text,p.dueAt,p.id,p.messageId); return true; },
+				deleteMemory: p => { checkProject(p.project); store.deleteMemory(p.project,p.id); return true; },
+				getFolders: () => folders.folderView(chat.isBusy()),
+				addFolders: async ({ project }) => {
+					checkProject(project);
+					const originalStore = store;
+					const paths = await Utils.openFileDialog({
+						startingFolder: homedir(), canChooseFiles: false, canChooseDirectory: true, allowsMultipleSelection: true,
+					}).finally(() => panelWin?.focus());
+					if (paths.some(Boolean)) {
+						checkProject(project);
+						if (originalStore !== store) throw new Error("프로젝트가 변경됐어요. 폴더를 다시 선택해 주세요.");
+						folders.addFolders(paths.filter(Boolean));
+					}
+					return folders.folderView(chat.isBusy());
+				},
+				removeFolder: ({ project, id }) => {
+					checkProject(project);
+					folders.removeFolder(id);
+					return folders.folderView(chat.isBusy());
+				},
+				answerFileReview: ({ id, accept }) => folders.reviews.answer(id, accept),
+				snooze: () => { context.dismissSuggestion(); send("settingsChanged",getSettings()); return true; },
 				ask: async ({ text, attachments, webSearch }) => {
 					const t = text.trim();
 					const ids = (attachments ?? []).slice(0, attach.MAX_ATTACHMENTS);
@@ -146,8 +193,11 @@ function makeRPC() {
 				},
 				getSettings: () => getSettings(),
 				saveSettings: ({ settings, apiKeys }) => {
+					const switchStore = settings.memoryEnabled !== getSettings().memoryEnabled;
+					if (switchStore) requireIdle();
 					const s = saveSettings(settings, apiKeys);
-					context.rescheduleProactive();
+					context.invalidateCapture();
+					if (switchStore) { changeStorage(); projectChanged(); }
 					send("settingsChanged", s);
 					return s;
 				},
@@ -170,6 +220,7 @@ function makeRPC() {
 					resizePet(width, height);
 					return { ok: true };
 				},
+				stopWalk: () => { ++walkSeq; rememberPetPosition(); return { ok: true }; },
 				walkPet: async ({ dx, durationMs }) => {
 					await walkPet(dx, durationMs);
 					return { ok: true };
@@ -313,6 +364,7 @@ function createPetWindow(atHome = false) {
 	});
 	petWin.setAlwaysOnTop(true);
 	petWin.setVisibleOnAllWorkspaces(true);
+	petWin.webview.setNavigationRules(["^*", "views://app/pet/index.html*"]);
 	petWin.on("close", () => {
 		petWin = null;
 		drag = null;
@@ -422,7 +474,9 @@ async function walkPet(dx: number, durationMs: number) {
 	for (let i = 1; i <= steps; i++) {
 		if (!petWin || drag || seq !== walkSeq) return;
 		const cur = petWin.getFrame();
-		const x = Math.round(cur.x + (target - cur.x) / (steps - i + 1));
+		const progress = i / steps;
+		const eased = progress * progress * (3 - 2 * progress);
+		const x = Math.round(f.x + (target - f.x) * eased);
 		petWin.setPosition(x, cur.y);
 		notePetFrame({ x, y: cur.y, width: cur.width, height: cur.height });
 		await Bun.sleep(33);
@@ -432,7 +486,7 @@ async function walkPet(dx: number, durationMs: number) {
 
 // ---------- 패널 창 ----------
 
-function openPanel(tab: "chat" | "timeline" | "settings") {
+function openPanel(tab: PanelTab) {
 	if (panelWin) {
 		panelWin.show();
 		panelWin.focus();
@@ -454,6 +508,7 @@ function openPanel(tab: "chat" | "timeline" | "settings") {
 		},
 		rpc: makeRPC(),
 	});
+	panelWin.webview.setNavigationRules(["^*", "views://app/panel/index.html*"]);
 	panelWin.on("close", () => {
 		panelWin = null;
 	});
@@ -526,6 +581,11 @@ async function regionAsk() {
 ApplicationMenu.setApplicationMenu([
 	{
 		submenu: [
+			{ label: "펫에게 말 걸기", action: "ask" },
+			{ label: "대화 열기", action: "panel" },
+			{ label: "프로젝트 기억", action: "memory" },
+			{ label: "연결 폴더", action: "folders" },
+			{ type: "separator" },
 			{ label: "Inky에 관하여", action: "about" },
 			{ type: "separator" },
 			{ label: "Inky 종료", role: "quit", accelerator: "q" },
@@ -573,6 +633,8 @@ function updateTrayMenu() {
 		{ type: "normal", label: running ? "공부 세션 끝내기 (화면 기록 중지)" : "공부 세션 시작 (1분마다 화면 기록)", action: "toggle-session" },
 		{ type: "divider" },
 		{ type: "normal", label: "대화 패널", action: "panel" },
+		{ type: "normal", label: "프로젝트 기억", action: "memory" },
+		{ type: "normal", label: "연결 폴더", action: "folders" },
 		{ type: "normal", label: "화면 기록 타임라인", action: "timeline" },
 		{ type: "normal", label: "설정", action: "settings" },
 		{ type: "divider" },
@@ -606,8 +668,10 @@ function runMenuAction(action: string | undefined) {
 		case "panel":
 			openPanel("chat");
 			break;
+		case "memory":
+		case "folders":
 		case "timeline":
-			openPanel("timeline");
+			openPanel(action);
 			break;
 		case "settings":
 			openPanel("settings");
@@ -654,6 +718,8 @@ function showAppContextMenu(_where: "pet" | "panel", editable: boolean, hasSelec
 		{ type: "normal", label: "물어보기 (⌥Space)", action: "ask" },
 		{ type: "normal", label: "영역 찍어서 물어보기", action: "region-ask" },
 		{ type: "normal", label: "대화 패널", action: "panel" },
+		{ type: "normal", label: "프로젝트 기억", action: "memory" },
+		{ type: "normal", label: "연결 폴더", action: "folders" },
 		{ type: "normal", label: "화면 기록 타임라인", action: "timeline" },
 		{ type: "normal", label: "설정", action: "settings" },
 		{ type: "divider" },
@@ -718,7 +784,7 @@ const screenOk = hasScreenPermission();
 console.log(`[study-pet] 화면 기록 권한: ${screenOk ? "있음" : "없음"}`);
 // 진단용: 실행할 때마다 권한 상태를 남긴다 (userData/inky.log)
 appLog(`start v${appVersion()} screenPermission=${screenOk}`);
-if (!screenOk) {
+if (!screenOk && getSettings().capture.allowedApps.length) {
 	setTimeout(() => {
 		const line =
 			"화면 기록 권한이 꺼져 있어서 지금은 화면을 못 봐. 시스템 설정 → 개인정보 보호 및 보안 → 화면 및 시스템 오디오 녹음에서 Inky를 껐다 켜고 앱을 다시 실행해 줘. (메뉴바 🖋️ → 화면 기록 권한 확인)";

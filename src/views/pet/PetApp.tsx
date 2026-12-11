@@ -1,11 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { CaptureState, PetAction, PetMood } from "../../shared/types";
+import type { CaptureState, PetMood } from "../../shared/types";
 import { PetBody, usePetPack } from "../common/PetCharacter";
 import { api, on } from "../common/rpc";
 import { useChat } from "../common/useChat";
 import { useCharacter } from "../common/useCharacter";
 import { AttachStrip, CaptureButtons, useAttachments } from "../common/attachments";
-import { useGaze } from "./useGaze";
+import { AnimationController } from "./AnimationController";
 
 const BUBBLE_HIDE_MS = 15_000;
 const PAD = 8;
@@ -14,87 +14,49 @@ const HEAD_RATIO = 0.5;
 /** 이 시간 안에 이만큼 클릭하면 어지러워한다 */
 const BURST_MS = 1000;
 const BURST_CLICKS = 3;
-/** 만진 뒤 이 시간 동안은 혼자 하는 행동을 쉰다 */
-const QUIET_AFTER_TOUCH_MS = 6000;
-const PAT_LINES = ["헤헤", "좋아~", "기분 좋다!", "히히, 간지러워"];
-const DIZZY_LINES = ["어지러워…", "그만 그만!", "빙글빙글~"];
-
-type Reaction = { kind: "pat" | "dizzy"; line: string; key: number };
-
-function pick<T>(list: T[]): T {
-	return list[Math.floor(Math.random() * list.length)];
-}
-
-/** 가만히 있을 때 고를 행동과 가중치 */
-function pickAction(mood: PetMood, running: boolean): PetAction {
-	const hour = new Date().getHours();
-	const late = hour >= 23 || hour < 5;
-	const table: [PetAction, number][] = running
-		? [
-				["read", 5],
-				["lookAround", 2],
-				["stretch", 1],
-				["hop", 1],
-				["walk", 1],
-			]
-		: [
-				["lookAround", 3],
-				["hop", 2],
-				["walk", 3],
-				["stretch", 2],
-				["wave", 2],
-				["spin", 1],
-				["read", 2],
-				["doze", late ? 6 : 1],
-			];
-	if (mood !== "idle" && mood !== "focus") return "none";
-	const total = table.reduce((a, [, w]) => a + w, 0);
-	let r = Math.random() * total;
-	for (const [a, w] of table) {
-		if ((r -= w) <= 0) return a;
-	}
-	return "none";
-}
-
-const ACTION_MS: Record<PetAction, number> = {
-	none: 0,
-	hop: 1500,
-	lookAround: 2500,
-	stretch: 1900,
-	read: 14000,
-	wave: 1700,
-	doze: 20000,
-	spin: 1000,
-	walk: 2600,
-};
+import { useFolders } from "../common/useFolders";
 
 export function PetApp() {
-	const { messages, busy } = useChat();
+	const { messages, busy: chatBusy } = useChat();
+	const { view: folders } = useFolders();
+	const busy = chatBusy || folders?.busy;
 	const [mood, setMood] = useState<PetMood>("idle");
-	const [action, setAction] = useState<PetAction>("none");
+	const [animation] = useState(() => new AnimationController());
 	const [inputOpen, setInputOpen] = useState(false);
 	const [text, setText] = useState("");
 	const [search, setSearch] = useState(false);
+	const approval = folders?.reviews[0]?.title;
+	const [suggestion, setSuggestion] = useState(false);
 	const [bubbleVisible, setBubbleVisible] = useState(false);
 	const [hint, setHint] = useState<string | null>(null);
 	const [hovering, setHovering] = useState(false);
-	const [capture, setCapture] = useState<CaptureState>({ running: false, paused: false, goal: "", startedAt: null, lastCaptureAt: null });
+	const [capture, setCapture] = useState<CaptureState>({
+		running: false,
+		paused: false,
+		goal: "",
+		startedAt: null,
+		lastCaptureAt: null,
+	});
 	const [goalDraft, setGoalDraft] = useState("");
 
 	const rootRef = useRef<HTMLDivElement>(null);
 	const inputRef = useRef<HTMLTextAreaElement>(null);
 	const petRef = useRef<HTMLDivElement>(null);
 	/** 왼쪽 버튼으로 누른 동안만 살아 있는 드래그 상태 */
-	const drag = useRef<{ pointerId: number; x: number; y: number; moved: boolean; raf: number; dx: number; dy: number; headHit: boolean } | null>(null);
-	const walkDir = useRef<1 | -1>(-1);
-	const [reaction, setReaction] = useState<Reaction | null>(null);
-	const reactTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const drag = useRef<{
+		pointerId: number;
+		x: number;
+		y: number;
+		moved: boolean;
+		raf: number;
+		dx: number;
+		dy: number;
+	} | null>(null);
 	/** 최근 클릭 시각과, 연타가 시작되기 전 입력창 상태 */
 	const clicks = useRef<number[]>([]);
+	const suppressClick = useRef(false);
 	const inputBeforeBurst = useRef(false);
-	const lastTouch = useRef(0);
 	const [dragging, setDragging] = useState(false);
-	const [look, setLook] = useState<-1 | 0 | 1>(0);
 	const pack = usePetPack();
 	const headRatio = pack?.head ?? HEAD_RATIO;
 
@@ -104,34 +66,40 @@ export function PetApp() {
 	};
 	const att = useAttachments({ from: "pet", onIncoming: openInput });
 	const character = useCharacter();
-	useGaze(petRef, {
-		active: !dragging && action !== "doze" && action !== "read",
-		strength: capture.running ? 0.6 : 1,
-		onSide: setLook,
-	});
 
 	const last = [...messages].reverse().find((m) => m.role === "assistant");
 
 	useEffect(() => {
-		api.getCaptureState({}).then(setCapture).catch(() => {});
+		api
+			.getCaptureState({})
+			.then(setCapture)
+			.catch(() => {});
 		const offs = [
+			on("projectChanged", () => {
+				setBubbleVisible(false);
+				setSuggestion(false);
+			}),
 			on("mood", ({ mood }) => setMood(mood)),
 			on("focusInput", () => {
 				setInputOpen(true);
 				setTimeout(() => inputRef.current?.focus(), 30);
 			}),
 			on("messageAdded", (m) => {
+				setSuggestion(false);
 				if (m.role === "assistant") {
 					setBubbleVisible(true);
-					setAction("none");
+					animation.touch();
 				}
 			}),
-			on("petSays", ({ kind }) => setAction(kind === "joke" ? "spin" : kind === "break" ? "stretch" : "wave")),
+			on("petSays", ({ kind, proactive }) => {
+				setSuggestion(!!proactive);
+				animation.play(kind === "joke" ? "spin" : kind === "break" ? "stretch" : "wave");
+			}),
 			on("captureState", setCapture),
-			on("petDragReset", () => endDrag(false)),
+			on("petDragReset", () => endDrag()),
 		];
 		// 창 밖에서 버튼을 놓거나 포커스를 잃어도 드래그가 남지 않게 한다
-		const stop = () => endDrag(false);
+		const stop = () => endDrag();
 		window.addEventListener("blur", stop);
 		window.addEventListener("pointerup", stop);
 		document.addEventListener("visibilitychange", stop);
@@ -142,34 +110,6 @@ export function PetApp() {
 			document.removeEventListener("visibilitychange", stop);
 		};
 	}, []);
-
-	// 가만히 있을 때 8~20초마다 행동 하나
-	useEffect(() => {
-		if (busy || inputOpen) return;
-		let cancelled = false;
-		let t: ReturnType<typeof setTimeout>;
-		const loop = () => {
-			t = setTimeout(async () => {
-				if (cancelled) return;
-				if (Date.now() - lastTouch.current < QUIET_AFTER_TOUCH_MS) return loop();
-				const a = pickAction(mood, capture.running);
-				setAction(a);
-				if (a === "walk") {
-					// 화면 가장자리에 닿으면 방향을 바꾼다
-					const dx = walkDir.current * (40 + Math.random() * 80);
-					walkDir.current = Math.random() < 0.5 ? 1 : -1;
-					void api.walkPet({ dx, durationMs: ACTION_MS.walk }).catch(() => {});
-				}
-				setTimeout(() => !cancelled && setAction("none"), ACTION_MS[a]);
-				loop();
-			}, 8000 + Math.random() * 12000);
-		};
-		loop();
-		return () => {
-			cancelled = true;
-			clearTimeout(t);
-		};
-	}, [busy, inputOpen, mood, capture.running]);
 
 	useEffect(() => {
 		if (!bubbleVisible || busy || hovering) return;
@@ -207,8 +147,8 @@ export function PetApp() {
 		}
 	}
 
-	/** 드래그를 끝낸다. click이면 (거의 안 움직였으면) 입력창을 연다 */
-	function endDrag(asClick: boolean) {
+	/** Release pointer capture and native movement. Clicks are handled after pointerup. */
+	function endDrag() {
 		const d = drag.current;
 		if (!d) return;
 		drag.current = null;
@@ -216,19 +156,26 @@ export function PetApp() {
 		const el = petRef.current;
 		if (el?.hasPointerCapture?.(d.pointerId)) el.releasePointerCapture(d.pointerId);
 		setDragging(false);
+		animation.update({ dragging: false });
 		void api.dragPet({ phase: "end" }).catch(() => {});
-		if (asClick && !d.moved) onPetClick(d.headHit);
 	}
 
 	function onPetPointerDown(e: React.PointerEvent<HTMLDivElement>) {
 		// 왼쪽 버튼만 끈다. 오른쪽 클릭(⌃클릭 포함)은 메뉴용이라 드래그를 시작하지 않는다
 		if (e.button !== 0 || e.ctrlKey) return;
 		e.preventDefault();
-		endDrag(false);
+		endDrag();
+		suppressClick.current = false;
 		e.currentTarget.setPointerCapture(e.pointerId);
-		const r = e.currentTarget.getBoundingClientRect();
-		const headHit = r.height > 0 && (e.clientY - r.top) / r.height < headRatio;
-		drag.current = { pointerId: e.pointerId, x: e.screenX, y: e.screenY, moved: false, raf: 0, dx: 0, dy: 0, headHit };
+		drag.current = {
+			pointerId: e.pointerId,
+			x: e.screenX,
+			y: e.screenY,
+			moved: false,
+			raf: 0,
+			dx: 0,
+			dy: 0,
+		};
 		void api.dragPet({ phase: "start" }).catch(() => {});
 	}
 
@@ -236,12 +183,16 @@ export function PetApp() {
 		const d = drag.current;
 		if (!d || e.pointerId !== d.pointerId) return;
 		// 버튼이 이미 떨어졌는데 pointerup을 못 받은 경우
-		if ((e.buttons & 1) === 0) return endDrag(false);
+		if ((e.buttons & 1) === 0) return endDrag();
 		d.dx = e.screenX - d.x;
 		d.dy = e.screenY - d.y;
 		if (!d.moved && d.dx * d.dx + d.dy * d.dy < 25) return;
-		if (!d.moved) setDragging(true);
+		if (!d.moved) {
+			animation.update({ dragging: true });
+			setDragging(true);
+		}
 		d.moved = true;
+		suppressClick.current = true;
 		if (d.raf) return;
 		d.raf = requestAnimationFrame(() => {
 			if (drag.current !== d) return;
@@ -250,16 +201,10 @@ export function PetApp() {
 		});
 	}
 
-	function react(kind: Reaction["kind"], ms: number) {
-		if (reactTimer.current) clearTimeout(reactTimer.current);
-		setReaction({ kind, line: pick(kind === "pat" ? PAT_LINES : DIZZY_LINES), key: Date.now() });
-		reactTimer.current = setTimeout(() => setReaction(null), ms);
-	}
-
 	/** 머리 클릭 = 쓰다듬기, 몸 클릭 = 통통 + 입력창, 연타 = 어지러움 */
 	function onPetClick(head: boolean) {
 		const now = Date.now();
-		lastTouch.current = now;
+		animation.touch();
 		const recent = clicks.current.filter((t) => now - t < BURST_MS);
 		if (!recent.length) inputBeforeBurst.current = inputOpen;
 		recent.push(now);
@@ -267,19 +212,16 @@ export function PetApp() {
 
 		if (recent.length >= BURST_CLICKS) {
 			clicks.current = [];
-			setAction("spin");
-			setTimeout(() => setAction("none"), ACTION_MS.spin);
-			react("dizzy", 1900);
+			animation.react("dizzy");
 			setInputOpen(inputBeforeBurst.current);
 			return;
 		}
 		if (head) {
-			setAction("none");
-			react("pat", 1700);
+			animation.touch();
+			animation.react("pat");
 			return;
 		}
-		setAction("hop");
-		setTimeout(() => setAction("none"), ACTION_MS.hop);
+		animation.play("hop");
 		setInputOpen((v) => {
 			const next = !v;
 			if (next) setTimeout(() => inputRef.current?.focus(), 30);
@@ -287,9 +229,6 @@ export function PetApp() {
 		});
 		if (last) setBubbleVisible(true);
 	}
-
-	// 쓰다듬으면 잠깐 기뻐한다. 대답하는 중(말하기·생각하기)이면 그 표정을 그대로 둔다
-	const shownMood: PetMood = reaction?.kind === "pat" && (mood === "idle" || mood === "focus") ? "happy" : mood;
 
 	const minutes = capture.startedAt ? Math.floor((Date.now() - capture.startedAt) / 60_000) : 0;
 
@@ -301,12 +240,30 @@ export function PetApp() {
 				onMouseEnter={() => setHovering(true)}
 				onMouseLeave={() => setHovering(false)}
 			>
+				{approval && (
+					<button
+						className="max-w-[280px] rounded-xl bg-amber-50 px-3 py-2 text-xs text-amber-950 shadow"
+						onClick={() => api.openPanel({ tab: "chat" })}
+					>
+						{approval} · 대화에서 검토
+					</button>
+				)}
 				{bubbleVisible && last && (
 					<div className="relative w-[380px] rounded-2xl bg-white/95 px-3 py-2 text-[13px] leading-relaxed text-slate-800 shadow-lg ring-1 ring-black/10 select-text">
 						<div className="max-h-[300px] overflow-y-auto whitespace-pre-wrap break-words pr-1">
-							{last.text || (busy ? "…" : "")}
+							{last.text || (busy ? folders?.activity || "…" : "")}
 						</div>
 						<div className="mt-1 flex justify-end gap-3 text-[11px] text-slate-500">
+							{suggestion && (
+								<button
+									onClick={() => {
+										void api.snooze({});
+										setBubbleVisible(false);
+									}}
+								>
+									1시간 조용히
+								</button>
+							)}
 							{busy && (
 								<button className="hover:text-slate-800" onClick={() => api.cancel({})}>
 									멈추기
@@ -362,7 +319,7 @@ export function PetApp() {
 							ref={inputRef}
 							value={text}
 							rows={2}
-							placeholder={`${character.name}에게 물어봐… (이미지 붙여넣기·끌어놓기 OK)`}
+							placeholder={`${character.name}에게 질문하거나 일을 부탁해…`}
 							onChange={(e) => setText(e.target.value)}
 							onPaste={att.onPaste}
 							onKeyDown={(e) => {
@@ -380,15 +337,32 @@ export function PetApp() {
 						{hint && <div className="text-[11px] text-amber-300">{hint}</div>}
 						<div className="flex items-center justify-between text-[11px] text-slate-300">
 							<CaptureButtons a={att} dark />
-							<label className="flex cursor-pointer items-center gap-1" title="답하기 전에 웹 검색을 먼저 함 (꺼 둬도 필요하면 알아서 검색)">
+							<label
+								className="flex cursor-pointer items-center gap-1"
+								title="답하기 전에 웹 검색을 먼저 함 (꺼 둬도 필요하면 알아서 검색)"
+							>
 								<input type="checkbox" checked={search} onChange={(e) => setSearch(e.target.checked)} />
 								🔎
 							</label>
 							<div className="flex items-center gap-2">
-								<button onClick={() => api.openPanel({ tab: "timeline" })} className="text-slate-400 hover:text-white" title="화면 기록">
+								<button
+									onClick={() => api.openPanel({ tab: "folders" })}
+									className="text-slate-300 hover:text-white"
+								>
+									폴더 {folders?.folders.length || ""}
+								</button>
+								<button
+									onClick={() => api.openPanel({ tab: "timeline" })}
+									className="text-slate-400 hover:text-white"
+									title="화면 기록"
+								>
 									🕘
 								</button>
-								<button onClick={() => api.openPanel({ tab: "settings" })} className="text-slate-400 hover:text-white" title="설정">
+								<button
+									onClick={() => api.openPanel({ tab: "settings" })}
+									className="text-slate-400 hover:text-white"
+									title="설정"
+								>
 									⚙︎
 								</button>
 								<button
@@ -405,31 +379,45 @@ export function PetApp() {
 
 				<div
 					ref={petRef}
+					role="button"
+					tabIndex={0}
+					aria-label={character.name + "에게 물어보기"}
+					onKeyDown={(e) => {
+						if (e.key === "Enter" || e.key === " ") {
+							e.preventDefault();
+							openInput();
+						}
+					}}
+					onClick={(e) => {
+						if (e.detail === 0) {
+							openInput();
+							return;
+						}
+						if (e.button !== 0 || e.ctrlKey || suppressClick.current) return;
+						const rect = e.currentTarget.getBoundingClientRect();
+						onPetClick((e.clientY - rect.top) / rect.height < headRatio);
+					}}
 					className="relative cursor-pointer touch-none select-none"
 					onPointerDown={onPetPointerDown}
 					onPointerMove={onPetPointerMove}
-					onPointerUp={(e) => drag.current?.pointerId === e.pointerId && endDrag(true)}
-					onPointerCancel={() => endDrag(false)}
-					onLostPointerCapture={() => endDrag(false)}
+					onPointerUp={(e) => drag.current?.pointerId === e.pointerId && endDrag()}
+					onPointerCancel={() => {
+						suppressClick.current = true;
+						endDrag();
+					}}
+					onLostPointerCapture={() => endDrag()}
 					title="클릭: 물어보기 · 머리 클릭: 쓰다듬기 · 드래그: 이동"
 				>
-					<div className="pet-gaze">
-						<PetBody pack={pack} mood={shownMood} action={action} size={110} reaction={reaction?.kind} reactionKey={reaction?.key} look={look} />
-					</div>
-					{reaction && (
-						<div key={reaction.key} className="pet-fx" aria-hidden>
-							{reaction.kind === "pat" ? (
-								<>
-									<span className="pet-fx-heart">♥</span>
-									<span className="pet-fx-heart">♥</span>
-									<span className="pet-fx-heart">♥</span>
-								</>
-							) : (
-								<span className="pet-fx-dizzy">💫</span>
-							)}
-							<span className="pet-fx-line">{reaction.line}</span>
-						</div>
-					)}
+					<PetBody
+						pack={pack}
+						controller={animation}
+						mood={mood}
+						busy={!!busy}
+						focused={capture.running}
+						inputOpen={inputOpen}
+						dragging={dragging}
+						size={110}
+					/>
 				</div>
 			</div>
 		</div>

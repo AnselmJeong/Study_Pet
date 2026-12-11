@@ -5,7 +5,7 @@
 import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import type { AttachResult, Attachment } from "../shared/types";
-import { hasScreenPermission } from "./capture";
+import { hasScreenPermission, safePixels, screenLocked } from "./capture";
 import { dataDir, getSettings } from "./settings";
 
 const MAX_EDGE = 1568;
@@ -83,6 +83,9 @@ export async function addFromData(data: string, mime: string): Promise<AttachRes
 	const raw = join(attachDir, `${id}.src.${ext}`);
 	try {
 		await Bun.write(raw, bytes);
+		if (!(await safePixels(raw))) {
+			return { ok: false, reason: "failed", message: "민감 정보가 감지됐거나 이미지를 로컬에서 검사할 수 없어요." };
+		}
 		if (!(await normalize(raw, join(attachDir, `${id}.jpg`)))) {
 			return { ok: false, reason: "failed", message: "이 이미지 형식은 읽을 수 없어" };
 		}
@@ -123,6 +126,9 @@ export async function addFromCapture(mode: "screen" | "region", hide: HideFn): P
 			if (mode === "region") return { ok: false, reason: "canceled" };
 			console.error("[attach] screencapture 실패", r.code, r.err);
 			return { ok: false, reason: "failed", message: "화면 캡처에 실패했어" };
+		}
+		if (screenLocked() || !(await safePixels(raw))) {
+			return { ok: false, reason: "failed", message: "민감 정보가 감지됐거나 화면을 로컬에서 검사할 수 없어 첨부하지 않았어요." };
 		}
 		if (!(await normalize(raw, join(attachDir, `${id}.jpg`)))) {
 			return { ok: false, reason: "failed", message: "캡처 이미지를 변환하지 못했어" };

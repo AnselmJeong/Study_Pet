@@ -10,6 +10,7 @@ export function useChat() {
 	useEffect(() => {
 		api.getHistory({}).then(setMessages).catch(console.error);
 		const offs = [
+			on("projectChanged", () => { setMessages([]); setBusy(false); api.getHistory({}).then(setMessages).catch(console.error); }),
 			on("messageAdded", (m) => {
 				setMessages((prev) => [...prev, m]);
 				if (m.role === "user") setBusy(true);
