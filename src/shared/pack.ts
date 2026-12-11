@@ -55,19 +55,28 @@ const FALLBACK: Partial<Record<PackStateName, PackStateName[]>> = {
 /** 클릭에 대한 짧은 반응 (펫 창) */
 export type PetReaction = "pat" | "dizzy";
 
-/** pack.json의 상태 하나: "파일", "폴더/", 또는 객체 */
+/** 상태 객체 하나 (변형 하나) */
+export type PackStateVariantSpec = {
+	frames?: string | string[];
+	sheet?: string;
+	columns?: number;
+	rows?: number;
+	count?: number;
+	fps?: number;
+	durations?: number[];
+	loop?: boolean;
+	/** 끝까지 간 뒤 거꾸로 돌아온다 (1-2-3-2-1). 같은 길이의 움직임을 프레임 절반으로 */
+	pingpong?: boolean;
+	/** 변형이 여럿일 때 한 변형을 몇 번 반복하고 바꿀지. 숫자 또는 [최소, 최대] (기본 [1, 3]) */
+	cycles?: number | [number, number];
+};
+
+/** pack.json의 상태 하나: "파일", "폴더/", 또는 객체. 객체에 variants를 주면 그중 무작위로 돌아가며 재생한다 */
 export type PackStateSpec =
 	| string
-	| {
-			frames?: string | string[];
-			sheet?: string;
-			columns?: number;
-			rows?: number;
-			count?: number;
-			fps?: number;
-			durations?: number[];
-			loop?: boolean;
-	  };
+	| (PackStateVariantSpec & {
+			variants?: (string | PackStateVariantSpec)[];
+	  });
 
 export type PackManifest = {
 	format?: number;
@@ -97,6 +106,12 @@ export type ResolvedState = {
 	durations: number[];
 	loop: boolean;
 	sheet?: { columns: number; rows: number; count: number };
+	/** 1-2-3-2-1로 왕복 재생 */
+	pingpong?: boolean;
+	/** 변형 하나를 반복할 횟수 범위 */
+	cycles?: [number, number];
+	/** 같은 상태의 다른 버전들 (이 상태 자신이 0번). 2개 이상이면 돌아가며 재생 */
+	variants?: ResolvedState[];
 };
 
 export type ResolvedPack = {
@@ -157,9 +172,30 @@ function expandFrames(spec: string | string[], files: PackFiles): string[] {
 	return out;
 }
 
-function resolveState(spec: PackStateSpec, defaultFps: number, files: PackFiles, errors: string[], name: string): ResolvedState | null {
+function clampCycles(c: PackStateVariantSpec["cycles"], fallback: [number, number]): [number, number] {
+	const fix = (n: unknown, d: number) => (typeof n === "number" && Number.isFinite(n) ? Math.max(1, Math.min(50, Math.round(n))) : d);
+	if (typeof c === "number") {
+		const n = fix(c, fallback[0]);
+		return [n, n];
+	}
+	if (Array.isArray(c)) {
+		const a = fix(c[0], fallback[0]);
+		const b = fix(c[1], a);
+		return [Math.min(a, b), Math.max(a, b)];
+	}
+	return fallback;
+}
+
+/** 변형 하나를 푼다. 상위 상태의 fps, loop, pingpong, cycles를 기본값으로 물려받는다 */
+function resolveVariant(
+	spec: string | PackStateVariantSpec,
+	inherit: { fps: number; loop?: boolean; pingpong?: boolean; cycles: [number, number] },
+	files: PackFiles,
+	errors: string[],
+	name: string,
+): ResolvedState | null {
 	const obj = typeof spec === "string" ? { frames: spec } : spec;
-	const fps = Math.max(0.2, Math.min(30, obj.fps ?? defaultFps));
+	const fps = Math.max(0.2, Math.min(30, obj.fps ?? inherit.fps));
 	let rels: string[];
 	let sheet: ResolvedState["sheet"];
 	if (obj.sheet) {
@@ -187,7 +223,35 @@ function resolveState(spec: PackStateSpec, defaultFps: number, files: PackFiles,
 		const d = obj.durations?.[i];
 		return typeof d === "number" && d > 0 ? Math.min(60_000, d) : base;
 	});
-	return { frames, durations, loop: obj.loop ?? true, sheet };
+	const pingpong = obj.pingpong ?? inherit.pingpong ?? false;
+	const cycles = clampCycles(obj.cycles, inherit.cycles);
+	return { frames, durations, loop: obj.loop ?? inherit.loop ?? true, sheet, ...(pingpong ? { pingpong } : {}), cycles };
+}
+
+function resolveState(spec: PackStateSpec, defaultFps: number, files: PackFiles, errors: string[], name: string): ResolvedState | null {
+	if (typeof spec === "string") return resolveVariant(spec, { fps: defaultFps, cycles: [1, 3] }, files, errors, name);
+	const inherit = {
+		fps: spec.fps ?? defaultFps,
+		loop: spec.loop,
+		pingpong: spec.pingpong,
+		cycles: clampCycles(spec.cycles, [1, 3]),
+	};
+	const list: ResolvedState[] = [];
+	if (spec.frames || spec.sheet) {
+		const main = resolveVariant(spec, inherit, files, errors, name);
+		if (main) list.push(main);
+	}
+	if (Array.isArray(spec.variants)) {
+		spec.variants.forEach((v, i) => {
+			const st = resolveVariant(v, inherit, files, errors, `${name}.variants[${i}]`);
+			if (st) list.push(st);
+		});
+	} else if (!spec.frames && !spec.sheet) {
+		errors.push(`${name}: frames, sheet, variants 중 하나는 있어야 해`);
+	}
+	if (!list.length) return null;
+	const [first, ...rest] = list;
+	return rest.length ? { ...first, variants: list } : first;
 }
 
 /** pack.json을 검사하고 화면에 그릴 수 있는 형태로 푼다 */
@@ -272,4 +336,12 @@ export function pickState(pack: ResolvedPack, want: PackStateName): { name: Pack
 		if (st) return { name, state: st };
 	}
 	return { name: "idle", state: pack.states.idle! };
+}
+
+/** 왕복(pingpong)이면 0,1,2,1 / 아니면 0,1,2. loop가 아닌 왕복은 0으로 돌아와 멈춘다 */
+export function frameSequence(n: number, pingpong: boolean, loop: boolean): number[] {
+	const fwd = Array.from({ length: Math.max(1, n) }, (_, i) => i);
+	if (!pingpong || n < 2) return fwd;
+	const back = fwd.slice(1, -1).reverse();
+	return loop ? [...fwd, ...back] : [...fwd, ...back, 0];
 }

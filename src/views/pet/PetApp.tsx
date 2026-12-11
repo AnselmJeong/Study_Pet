@@ -414,7 +414,7 @@ export function PetApp() {
 					title="클릭: 물어보기 · 머리 클릭: 쓰다듬기 · 드래그: 이동"
 				>
 					<div className="pet-gaze">
-						<PetBody pack={pack} mood={shownMood} action={action} size={110} reaction={reaction?.kind} look={look} />
+						<PetBody pack={pack} mood={shownMood} action={action} size={110} reaction={reaction?.kind} reactionKey={reaction?.key} look={look} />
 					</div>
 					{reaction && (
 						<div key={reaction.key} className="pet-fx" aria-hidden>
